@@ -208,3 +208,41 @@ def test_queue_keeps_running_questions_and_takes_fewer_after_a_drop():
     assert [s.lanes for s in lanes.segments] == [4, 3, 2]
     assert sum(s.questions for s in lanes.segments) == 12
     assert sum(s.questions for s in lanes.segments[2:]) >= 1
+
+
+def test_one_retried_429_does_not_drop_a_lane():
+    lanes, clock, lines = make()
+    clock.now += 1
+    lanes.observe(signal(clock, "retried_429"))
+    oks(lanes, clock, 3)
+    assert lanes.limit == 4 and lines == []
+
+
+def test_five_retried_429_in_recent_twenty_drop_one_lane():
+    lanes, clock, lines = make()
+    for n in range(al.RETRIED_WINDOW):
+        clock.now += 1
+        lanes.observe(signal(clock, "retried_429" if n % 4 == 0 else "ok"))
+    assert lanes.limit == 3
+    assert lines == ["2026-12-13T20:00:00 nvidia 4→3 재시도 429 5/17"]
+
+
+def test_retried_429_spread_wider_than_window_does_not_drop():
+    lanes, clock, _ = make(high=4)
+    for n in range(100):
+        clock.now += 1
+        lanes.observe(signal(clock, "retried_429" if n % 5 == 0 else "ok"))
+    assert lanes.limit == 4
+
+
+def test_retried_429_is_not_counted_as_success_for_increase():
+    lanes, clock, _ = make()
+    for _ in range(al.INCREASE_AFTER - 1):
+        clock.now += 1
+        lanes.observe(signal(clock))
+    clock.now += 1
+    lanes.observe(signal(clock, "retried_429"))
+    assert lanes.limit == 4
+    clock.now += 1
+    lanes.observe(signal(clock))
+    assert lanes.limit == 5

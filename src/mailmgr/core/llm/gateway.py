@@ -93,7 +93,7 @@ def parallel_evaluation_calls() -> Iterator[Thread]:
 CONNECTION_TEST_TIMEOUT = 30.0
 
 
-type CallOutcome = Literal["ok", "rate_limited", "timeout", "server_error", "other"]
+type CallOutcome = Literal["ok", "retried_429", "rate_limited", "timeout", "server_error", "other"]
 
 
 @dataclass(frozen=True)
@@ -128,12 +128,13 @@ def observe_calls(observer: Callable[[CallSignal], None]) -> Iterator[None]:
 
 
 def _call_outcome(status: str, exc: BaseException | None, http_429_count: int) -> CallOutcome:
-    if http_429_count or isinstance(exc, RateLimited):
+    """retried_429: 429가 있었지만 다시 보내 성공. rate_limited: 429로 다시 보내기를 다 쓰고 실패."""
+    if isinstance(exc, RateLimited):
         return "rate_limited"
     if status == "done":
-        return "ok"
+        return "retried_429" if http_429_count else "ok"
     if exc is None:
-        return "other"
+        return "rate_limited" if http_429_count else "other"
     if _timeout(exc) or any(_timeout(cause) for cause in (exc.__cause__, exc.__context__) if cause):
         return "timeout"
     code = http_status(exc)

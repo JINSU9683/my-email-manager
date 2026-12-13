@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -28,6 +29,9 @@ HOLD_AFTER_DECREASE = 300.0
 # 지연 = 걸린 초 ÷ max(출력 토큰, 이 값). 짧은 도구 호출 응답이 고정 지연에 끌려가지 않게 한다.
 LATENCY_FLOOR_TOKENS = 64
 FAILURES = frozenset({"rate_limited", "timeout", "server_error"})
+# 줄임: 마지막 변경 뒤 보낸 최근 호출 이만큼 중 다시 보내 성공한 429가 RETRIED_LIMIT개 이상이면.
+RETRIED_WINDOW = 20
+RETRIED_LIMIT = 5
 
 _AUTO = re.compile(r"auto(?:\((\d+)-(\d+)\))?")
 
@@ -61,6 +65,8 @@ class _State:
     changed_at: float
     decreased_at: float | None = None
     window: list[float] = field(default_factory=list)
+    # 마지막 변경 뒤 보낸 호출의 "다시 보내 성공한 429" 여부(최근 RETRIED_WINDOW개).
+    recent: deque[bool] = field(default_factory=lambda: deque(maxlen=RETRIED_WINDOW))
     best: float | None = None
     active: int = 0
 
@@ -97,7 +103,7 @@ class AdaptiveLanes:
 
     def observe(self, signal: CallSignal) -> None:
         """모델 호출 시도 하나의 결과. 마지막 변경 전에 보낸 호출은 판단에 쓰지 않는다."""
-        if signal.endpoint != self.endpoint or signal.outcome not in FAILURES | {"ok"}:
+        if signal.endpoint != self.endpoint or signal.outcome not in FAILURES | {"ok", "retried_429"}:
             return
         with self._cond:
             state = self._state
@@ -107,6 +113,12 @@ class AdaptiveLanes:
                 state.window.clear()
                 if state.limit > self.low:
                     self._change(state.limit - 1, signal.outcome)
+                return
+            state.recent.append(signal.outcome == "retried_429")
+            if signal.outcome == "retried_429":
+                # 게이트웨이가 기다렸다 다시 보내 흡수한 429는 자주 쌓일 때만 줄인다. 성공 수에도 세지 않는다.
+                if sum(state.recent) >= RETRIED_LIMIT and state.limit > self.low:
+                    self._change(state.limit - 1, f"재시도 429 {sum(state.recent)}/{len(state.recent)}")
                 return
             state.window.append(latency(signal))
             if len(state.window) < INCREASE_AFTER:
@@ -122,6 +134,8 @@ class AdaptiveLanes:
         state, old = self._state, self._state.limit
         now = self.clock()
         state.limit, state.changed_at = new, now
+        state.window.clear()
+        state.recent.clear()
         if new < old:
             state.decreased_at = now
         at = self.wall()

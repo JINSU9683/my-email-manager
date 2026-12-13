@@ -74,9 +74,18 @@ def test_success_is_ok_with_endpoint_and_output_tokens(conn):
     assert signal.seconds >= 0
 
 
-def test_server_429_counts_as_rate_limited_even_when_resend_succeeds(conn):
+def test_server_429_absorbed_by_resend_is_retried_429(conn):
     (signal,) = _observed(conn, _Status(429), "답")
-    assert signal.outcome == "rate_limited"
+    assert signal.outcome == "retried_429"
+
+
+def test_server_429_that_exhausts_resends_is_rate_limited(conn):
+    seen: list[gw.CallSignal] = []
+    with gw.observe_calls(seen.append), pytest.raises(Exception, match="요청 한도"):
+        _gateway(_Status(429), _Status(429), _Status(429)).invoke(
+            conn, "probe", [HumanMessage("질문")], wait_limit=600.0
+        )
+    assert [s.outcome for s in seen] == ["rate_limited"]
 
 
 def test_5xx_and_timeout_are_separate_outcomes(conn):
