@@ -598,3 +598,16 @@ def test_rtf_merged_cells_become_colspan_and_rowspan() -> None:
     assert [td.get_text() for td in rows[3].find_all("td")] == ["T-car", "대기"]
     assert rows[5].td["colspan"] == "2" and rows[5].td.get_text() == "합친칸"
     assert "뒤 문단" in soup.get_text()
+
+
+def test_body_document_uses_outlook_korean_font_by_default() -> None:
+    """본문 문서는 브라우저 기본 글꼴(굴림 계열) 대신 Outlook과 같은 맑은 고딕을 기본으로 쓴다.
+
+    HTML 메일이 요소에 직접 정한 글꼴은 그대로 둔다(본문 전체 기본값만 바꾼다).
+    """
+    plain = render_body(MailBody("plain", "한 줄\n두 줄"), 1)
+    head = plain.html.split("<body>", 1)[0]
+    assert "Malgun Gothic" in head and "<style>" in head
+    assert "line-height:1.6" in plain.html
+    rich = render_body(MailBody("html", '<p style="font-family:Arial">영문 글꼴</p>'), 1)
+    assert "font-family:Arial" in rich.html

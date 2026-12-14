@@ -183,10 +183,21 @@ export function ViewerContent({ mailId, attachmentId, embedded, highlight, onSel
     const frame = iframe.current
     const doc = frame?.contentDocument
     if (!loaded || !frame || !doc?.documentElement) return
-    const fit = () => { frame.style.height = `${Math.max(480, doc.documentElement.scrollHeight + 2)}px` }
+    // 짧은 메일 아래에 빈 칸이 크게 남아 같은 스레드가 밀려나지 않게 최소 높이는 낮게 두고,
+    // 문서 전체(늘 iframe 높이 이상)가 아니라 본문 내용의 끝으로 잰다. 그래야 줄어들 수도 있다.
+    const fit = () => {
+      const body = doc.body
+      const content = body
+        ? Math.ceil(
+            // 근거 강조가 본문 안을 스크롤해도 높이가 줄지 않게 스크롤 위치를 더해 잰다.
+            body.getBoundingClientRect().bottom + (doc.defaultView?.scrollY ?? 0) + parseFloat(getComputedStyle(body).marginBottom || '0'),
+          )
+        : doc.documentElement.scrollHeight
+      frame.style.height = `${Math.max(160, content + 2)}px`
+    }
     fit()
     const observer = new ResizeObserver(fit)
-    observer.observe(doc.documentElement)
+    observer.observe(doc.body ?? doc.documentElement)
     return () => observer.disconnect()
   }, [loaded])
 

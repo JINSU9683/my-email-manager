@@ -1,0 +1,120 @@
+/* 시간 막대(사람 탭·스레드 카드 공통). 색은 감싼 화면이 --strip-* 를 정해 바꿀 수 있고(스레드 카드는 어두운 테마),
+   정하지 않으면 앱 청록 값을 쓴다. 이 파일은 층(@layer) 밖이라 기본값을 변수 대체값으로만 둔다. */
+
+.time-strip {
+  --slots: 12;
+  margin: var(--strip-gap, 18px) 0 0;
+}
+
+.time-strip-bars,
+.time-strip-eras,
+.time-strip-ticks {
+  display: grid;
+  grid-template-columns: repeat(var(--slots), minmax(0, 1fr));
+  column-gap: clamp(1px, 0.4vw, 4px);
+}
+
+.time-strip-bars {
+  align-items: end;
+  height: var(--strip-height, 64px);
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--strip-line, var(--line, #dfe7e8));
+}
+
+/* 진한 부분(count)과 그 위에 쌓는 옅은 부분(extra)을 한 막대의 그라데이션 경계로 나눈다. */
+.time-strip-bar {
+  --h: 0;
+  --part: 1;
+  display: block;
+  height: max(4px, calc(var(--h) * 100%));
+  padding: 0;
+  border: 0;
+  border-radius: 3px 3px 1px 1px;
+  background: linear-gradient(
+    to top,
+    var(--strip-ink, var(--brand, #007467)) calc(var(--part) * 100%),
+    var(--strip-extra, #b7791f) calc(var(--part) * 100%)
+  );
+  opacity: calc(0.5 + var(--h) * 0.5);
+  transform-origin: bottom;
+  animation: time-strip-grow 520ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  animation-delay: calc(var(--i, 0) * 12ms);
+}
+
+.time-strip-bar.empty {
+  height: 2px;
+  background: var(--strip-line, var(--line, #dfe7e8));
+  opacity: 1;
+}
+
+button.time-strip-bar {
+  cursor: pointer;
+}
+
+button.time-strip-bar:hover {
+  opacity: 1;
+  filter: brightness(1.12);
+}
+
+button.time-strip-bar:focus-visible {
+  outline: 2px solid var(--strip-ink, var(--brand, #007467));
+  outline-offset: 2px;
+  opacity: 1;
+}
+
+@keyframes time-strip-grow {
+  from {
+    transform: scaleY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .time-strip-bar {
+    animation: none;
+  }
+}
+
+.time-strip-eras {
+  margin-top: 6px;
+}
+
+.time-strip-era {
+  min-width: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--strip-era, #e7f3f1);
+  color: var(--strip-era-ink, #2f5a57);
+  font-size: 12px;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.time-strip-era:nth-child(even) {
+  background: var(--strip-era-alt, #eef2f3);
+  color: var(--strip-era-alt-ink, #45585e);
+}
+
+.time-strip-ticks {
+  margin-top: 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--strip-quiet, var(--quiet, #607179));
+}
+
+.time-strip-tick {
+  white-space: nowrap;
+}
+
+.time-strip-tick.last {
+  justify-self: end;
+}
+
+.time-strip figcaption {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--strip-quiet, var(--quiet, #607179));
+  word-break: keep-all;
+}

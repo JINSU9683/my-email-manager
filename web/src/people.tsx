@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Search } from 'lucide-react'
 import { request } from './http.ts'
+import { edgeTicks, monthRange, spokenMonth } from './lib/time-buckets.ts'
+import { TimeStrip } from './time-strip.tsx'
 import './people.css'
 
 type SortKey = 'direct' | 'name' | 'recent'
@@ -87,29 +89,7 @@ function ym(value: string): string {
   return value.slice(0, 7)
 }
 
-function spokenMonth(value: string): string {
-  const m = /^(\d{4})-(\d{2})/.exec(value)
-  return m ? `${m[1]}년 ${Number(m[2])}월` : value
-}
 
-function monthRange(start: string, end: string): string[] {
-  const a = /^(\d{4})-(\d{2})/.exec(start)
-  const b = /^(\d{4})-(\d{2})/.exec(end)
-  if (!a || !b) return []
-  const out: string[] = []
-  let y = Number(a[1])
-  let mo = Number(a[2])
-  const last = Number(b[1]) * 12 + Number(b[2])
-  while (y * 12 + mo <= last && out.length < 240) {
-    out.push(`${y}-${String(mo).padStart(2, '0')}`)
-    mo += 1
-    if (mo > 12) {
-      mo = 1
-      y += 1
-    }
-  }
-  return out
-}
 
 /** 함께한 기간과 메일 수를 한 문장으로 쓴다. */
 function story(card: PersonCard): string {
@@ -153,64 +133,27 @@ function ActivityStrip({ card }: { card: PersonCard }) {
       if (i !== undefined) counts[i] += 1
     }
   }
-  const max = Math.max(1, ...counts)
   const peak = counts.indexOf(Math.max(...counts))
-  const eras = card.history.length > 1 ? card.history : []
-  const ticks = months
-    .map((m, i) => ({ m, i }))
-    .filter(({ m, i }) => i === 0 || i === months.length - 1 || (m.endsWith('-01') && i > 2 && i < months.length - 3))
-  const columns = { '--months': months.length } as CSSProperties
+  const history = card.history.length > 1 ? card.history : []
+  const eras = history.map((r, idx) => {
+    const from = index.get(ym(r.start)) ?? 0
+    const to = r.end ? (index.get(ym(r.end)) ?? months.length - 1) : months.length - 1
+    // 앞 구간과 달라진 칸만 적어 좁은 구간에서도 무엇이 바뀌었는지 읽히게 한다.
+    const prev = idx > 0 ? history[idx - 1] : null
+    const changed = prev ? [r.team !== prev.team ? r.team : '', r.title !== prev.title ? r.title : ''] : [r.team, r.title]
+    const full = [r.team, r.title].filter(Boolean).join(' ')
+    return { from, to, label: changed.filter(Boolean).join(' ') || full, title: `${formatRange(r.start, r.end)} ${full}` }
+  })
+  const marks = months.flatMap((m, i) => (m.endsWith('-01') ? [{ index: i, text: m.slice(0, 4) }] : []))
   return (
-    <figure className="people-activity" style={columns}>
-      <div
-        className="people-bars"
-        role="img"
-        aria-label={`${spokenMonth(months[0])}부터 ${spokenMonth(months[months.length - 1])}까지 달마다 이 사람이 메일을 보낸 스레드 수. 가장 많은 달은 ${spokenMonth(months[peak])} ${counts[peak]}개.`}
-      >
-        {months.map((m, i) => (
-          <span
-            key={m}
-            className={counts[i] ? 'people-bar' : 'people-bar people-bar-empty'}
-            style={{ '--h': counts[i] / max, '--i': Math.min(i, 40) } as CSSProperties}
-            title={`${m} 스레드 ${counts[i]}개`}
-          />
-        ))}
-      </div>
-      {eras.length > 0 && (
-        <div className="people-eras" aria-hidden="true">
-          {eras.map((r, idx) => {
-            const from = index.get(ym(r.start)) ?? 0
-            const to = r.end ? (index.get(ym(r.end)) ?? months.length - 1) : months.length - 1
-            // 앞 구간과 달라진 칸만 적어 좁은 구간에서도 무엇이 바뀌었는지 읽히게 한다.
-            const prev = idx > 0 ? eras[idx - 1] : null
-            const changed = prev ? [r.team !== prev.team ? r.team : '', r.title !== prev.title ? r.title : ''] : [r.team, r.title]
-            const label = changed.filter(Boolean).join(' ') || [r.team, r.title].filter(Boolean).join(' ')
-            return (
-              <span
-                key={`${r.start}-${idx}`}
-                className="people-era"
-                style={{ gridColumn: `${from + 1} / ${Math.max(from, to) + 2}` }}
-                title={`${formatRange(r.start, r.end)} ${[r.team, r.title].filter(Boolean).join(' ')}`}
-              >
-                {label}
-              </span>
-            )
-          })}
-        </div>
-      )}
-      <div className="people-ticks" aria-hidden="true">
-        {ticks.map(({ m, i }) => (
-          <span
-            key={m}
-            className={i === 0 ? 'people-tick first' : i === months.length - 1 ? 'people-tick last' : 'people-tick'}
-            style={{ gridColumn: `${i + 1}` }}
-          >
-            {i === 0 || i === months.length - 1 ? m : m.slice(0, 4)}
-          </span>
-        ))}
-      </div>
-      <figcaption>막대 하나는 한 달이고, 높이는 그달 이 사람이 메일을 보낸 스레드 수입니다.</figcaption>
-    </figure>
+    <TimeStrip
+      key={card.summary.address}
+      buckets={months.map((m, i) => ({ key: m, count: counts[i], title: `${m} 스레드 ${counts[i]}개` }))}
+      ticks={edgeTicks(months.length, months[0], months[months.length - 1], marks)}
+      eras={eras}
+      label={`${spokenMonth(months[0])}부터 ${spokenMonth(months[months.length - 1])}까지 달마다 이 사람이 메일을 보낸 스레드 수. 가장 많은 달은 ${spokenMonth(months[peak])} ${counts[peak]}개.`}
+      caption="막대 하나는 한 달이고, 높이는 그달 이 사람이 메일을 보낸 스레드 수입니다."
+    />
   )
 }
 

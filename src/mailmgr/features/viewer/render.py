@@ -105,10 +105,20 @@ def safe_css(css: str, refs: dict[str, str] | None = None) -> str:
     return re.sub(r"(?:expression|behavior|-moz-binding)\s*:[^;}]*", "", css, flags=re.I)
 
 
+# 본문 기본 글꼴. 정하지 않으면 Windows 브라우저가 굴림 계열을 써서 자간이 넓고 읽기 어렵다.
+# Outlook의 한글 기본 글꼴(맑은 고딕)에 맞춘다.
+# 웹 글꼴은 CSP(font-src 없음)로 받지 않으므로 설치된 글꼴만 쓴다.
+# HTML 메일이 요소에 직접 정한 글꼴·크기는 그대로 두도록 body 기본값만 정한다.
+BODY_STYLE = (
+    "<style>body{margin:12px 14px;"
+    "font-family:'Malgun Gothic','맑은 고딕','Apple SD Gothic Neo',system-ui,sans-serif}</style>"
+)
+
+
 def text_html(text: str) -> str:
     parts = re.split(r"(https?://[^\s<>]+)", text)
     return (
-        '<div style="white-space:pre-wrap">'
+        '<div style="white-space:pre-wrap;line-height:1.6">'
         + "".join(
             f'<a href="{html.escape(p, quote=True)}">{html.escape(p)}</a>' if i % 2 else html.escape(p)
             for i, p in enumerate(parts)
@@ -238,5 +248,11 @@ def render_body(
         set_tag_attribute_values={"a": {"target": "_blank", "rel": "noopener noreferrer"}},
     )
     text = BeautifulSoup(safe, "lxml").get_text(" ", strip=True)
-    document = '<!doctype html><html><head><meta charset="utf-8"></head><body>' + safe + "</body></html>"
+    document = (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        + BODY_STYLE
+        + "</head><body>"
+        + safe
+        + "</body></html>"
+    )
     return RenderedBody(document, external_count, text)

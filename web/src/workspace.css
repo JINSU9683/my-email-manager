@@ -131,6 +131,19 @@
   .mail-welcome p { margin: 0 0 22px; color: var(--quiet); font-size: 14px; word-break: keep-all; }
   .mail-welcome a { display: flex; align-items: center; gap: 7px; text-decoration: none; font-weight: 600; background: var(--tint); padding: 10px 16px; border-radius: 12px; font-size: 14px; }
   .mail-welcome a:hover { background: #ccf0e6; }
+  /* 스레드 펼치기: 기본 단추 모양(검은 테두리)이 앱 단추와 달랐다. 다른 보조 단추처럼 옅은 알약 모양으로 맞춘다. */
+  .mailbox-expand {
+    border: 1px solid #d6e0e2; border-radius: 999px; background: white; color: #34494f;
+    font-weight: 550; line-height: 1.6; cursor: pointer;
+  }
+  .mailbox-expand:hover:enabled { background: #edf8f5; border-color: #a6d9cf; }
+  .mailbox-expand[aria-expanded=true] { background: var(--tint); border-color: transparent; color: var(--brand); }
+  /* 따로 열기는 읽는 창 오른쪽 위에 둔다(넓은 화면에서 목록으로 단추가 숨어 왼쪽에 홀로 떠 있었다). */
+  .reading-actions { align-items: center; }
+  .reading-actions > a { margin-left: auto; font-size: 13px; font-weight: 550; }
+  /* 같은 스레드에서 지금 보는 메일: 회색 대신 메일함 목록의 선택 표시와 같게 한다. */
+  .thread-list li { border-bottom-color: #edf1f2; }
+  .thread-list .current { background: #e7f7f3; box-shadow: inset 3px 0 var(--brand); }
 }
 
 @layer components {

@@ -12,6 +12,8 @@ import { FilterChip } from './filter-chip.tsx'
 import { useIsMobile } from './hooks/use-mobile.ts'
 import { request } from './http.ts'
 import { MailDate, MailListContent } from './mail-list.tsx'
+import { bucketTimes } from './lib/time-buckets.ts'
+import { TimeStrip } from './time-strip.tsx'
 import './cards.css'
 
 const STATES = { open: '미결', resolved: '종결', unknown: '모름' } as const
@@ -172,6 +174,56 @@ function EvidenceLink({ mid, quote }: { mid: number; quote: string }) {
   return <a className="cards-evidence" href={`/mail/${mid}#${new URLSearchParams({ find: quote })}`} target="_blank" rel="noopener noreferrer">{quote}</a>
 }
 
+const PARTICIPANTS_SHOWN = 5
+
+function spokenDay(value: string, base?: string): string {
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return value
+  const b = base ? new Date(base) : null
+  const sameYear = b !== null && !Number.isNaN(b.getTime()) && b.getFullYear() === d.getFullYear()
+  return `${sameYear ? '' : `${d.getFullYear()}년 `}${d.getMonth() + 1}월 ${d.getDate()}일`
+}
+
+/** 기간과 메일 수를 한 문장으로 쓴다(사람 탭과 같은 말투). */
+function threadStory(card: CardDetail): string {
+  const first = card.first_at
+  const last = card.last_at
+  const sameDay = first && last && new Date(first).toDateString() === new Date(last).toDateString()
+  const when = !first ? '' : sameDay || !last ? `${spokenDay(first)}에 ` : `${spokenDay(first)}부터 ${spokenDay(last, first)}까지 `
+  const base = `${when}메일 ${card.mail_count}통이 오갔습니다.`
+  const after = card.mails.filter(mail => mail.after_card).length
+  return after > 0 ? `${base} 그중 ${after}통은 카드를 만든 뒤에 왔습니다.` : base
+}
+
+function ThreadTimeline({ card, onPick }: { card: CardDetail; onPick: (mailId: number) => void }) {
+  const grouped = bucketTimes(card.mails.flatMap(mail => mail.sent_at ? [{ at: mail.sent_at, extra: mail.after_card, ref: mail.mail_id }] : []))
+  if (!grouped || grouped.buckets.length < 3) return null
+  const unit = { day: '하루', week: '한 주', month: '한 달' }[grouped.unit]
+  const when = { day: '그날', week: '그 주', month: '그달' }[grouped.unit]
+  const after = card.mails.some(mail => mail.after_card)
+  return <TimeStrip
+    key={card.thread_id}
+    buckets={grouped.buckets}
+    ticks={grouped.ticks}
+    label={`${unit} 단위로 이 스레드에 오간 메일 수. 막대를 누르면 그 기간의 첫 메일로 갑니다.`}
+    caption={`막대 하나는 ${unit}, 높이는 ${when} 메일 수입니다.${after ? ' 호박색은 카드를 만든 뒤 온 메일입니다.' : ''} 막대를 누르면 ${when} 첫 메일로 갑니다.`}
+    onPick={bucket => { const ref = grouped.buckets.find(b => b.key === bucket.key)?.ref; if (ref) onPick(ref) }}
+  />
+}
+
+function Participants({ people }: { people: Person[] }) {
+  const [open, setOpen] = useState(false)
+  const names = people.map(person => person.name || person.address || '').filter(Boolean)
+  if (names.length === 0) return null
+  const shown = open ? names : names.slice(0, PARTICIPANTS_SHOWN)
+  const hidden = names.length - shown.length
+  return <p className="cards-participants">
+    <span className="cards-participants-label">참여자</span>
+    <span>{shown.join(', ')}</span>
+    {hidden > 0 && <button type="button" className="cards-participants-more" onClick={() => setOpen(true)}>외 {hidden}명 보기</button>}
+  </p>
+}
+
 function CardReading({ selected, onBack, onOpenMail }: { selected: number; onBack?: () => void; onOpenMail: (mid: number) => void }) {
   const [card, setCard] = useState<CardDetail | null>(null)
   const [error, setError] = useState('')
@@ -183,6 +235,16 @@ function CardReading({ selected, onBack, onOpenMail }: { selected: number; onBac
     return () => controller.abort()
   }, [selected])
 
+  // 시간 막대를 누르면 그 기간의 첫 메일로 스크롤하고 키보드 초점도 옮긴다.
+  const jumpToMail = (mid: number) => {
+    const link = document.getElementById(`card-mail-${mid}`)?.querySelector('a')
+    if (!link) return
+    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    link.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' })
+    link.focus({ preventScroll: true })
+    link.closest('li')?.classList.add('cards-mail-picked')
+    window.setTimeout(() => link.closest('li')?.classList.remove('cards-mail-picked'), 1600)
+  }
   const openMail = (event: MouseEvent<HTMLAnchorElement>, mid: number) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
     event.preventDefault()
@@ -196,13 +258,14 @@ function CardReading({ selected, onBack, onOpenMail }: { selected: number; onBac
       <p className="cards-ai-notice">AI가 만든 카드입니다. 원문과 다를 수 있습니다</p>
       <header>
         <h3>{card.subject}</h3>
-        {card.participants.length > 0 && <p>{card.participants.map(person => person.name || person.address).join(' · ')}</p>}
-        <p className="muted"><MailDate date={card.first_at} /> ~ <MailDate date={card.last_at} /> · 메일 {card.mail_count}통</p>
+        <p className="cards-story">{threadStory(card)}</p>
+        <ThreadTimeline card={card} onPick={jumpToMail} />
+        <Participants key={card.thread_id} people={card.participants} />
         {/* 만든 모델은 마우스를 올릴 때만 보인다(2026-11-26 e2e: 모델 전체 이름과 초 단위 시각이 늘 보였다). */}
-        <p className="muted" title={card.model ? `만든 모델: ${card.model}` : undefined}>{card.method === 'llm' ? 'AI' : '규칙'} · <time dateTime={card.created_at}>{new Date(card.created_at).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })}</time>에 만듦</p>
+        <p className="muted cards-made" title={card.model ? `만든 모델: ${card.model}` : undefined}>{card.method === 'llm' ? 'AI가' : '규칙으로'} <time dateTime={card.created_at}>{new Date(card.created_at).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })}</time>에 만듦</p>
         {card.status === 'failed' && <p><span className="cards-state cards-failed">카드 실패</span></p>}
         {card.format >= 2 && card.reflected < card.total && <p className="hint">{card.total}통 중 {card.reflected}통 반영</p>}
-        {card.format < 2 && card.new_mails > 0 && <p className="hint">카드 이후 새 메일 {card.new_mails}통</p>}
+        {card.format < 2 && card.new_mails > 0 && !card.mails.some(mail => mail.after_card) && <p className="hint">카드 이후 새 메일 {card.new_mails}통</p>}
         {card.truncated && <p className="hint">{card.format >= 2 ? '본문 일부만 본 메일이 있음' : '일부 메일만 보고 만든 카드'}</p>}
       </header>
       {card.summary && <section><h4>요약</h4><p>{card.summary}</p></section>}
@@ -224,7 +287,7 @@ function CardReading({ selected, onBack, onOpenMail }: { selected: number; onBac
       )}
       <section>
         <h4>메일</h4>
-        <ul className="cards-mails">{card.mails.map(mail => <li key={mail.mail_id}>
+        <ul className="cards-mails">{card.mails.map(mail => <li key={mail.mail_id} id={`card-mail-${mail.mail_id}`}>
           <a href={`/#mail/${mail.mail_id}`} onClick={event => openMail(event, mail.mail_id)} className="cards-mail-link">
             <span className="cards-mail-heading">
               <MailDate date={mail.sent_at} />
@@ -603,7 +666,7 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
         <div ref={sentinel} className="mailbox-sentinel" />
       </div>}
       {moreError && <p role="alert" className="error">{moreError}</p>}
-      {page?.next_cursor && <button type="button" onClick={() => void loadNext()}>50줄 더 보기</button>}
+      {page?.next_cursor && <button type="button" className="cards-more" onClick={() => void loadNext()}>50줄 더 보기</button>}
     </section>
     {panelView ? (
       isMobile ? <Sheet open={!!selected} onOpenChange={open => { if (!open) closeDetail() }}>

@@ -452,6 +452,37 @@
   .qa-root .cards-detail .cards-mail-link { display: grid; gap: 3px; padding: 6px 0; text-decoration: none; }
   .qa-root .cards-detail .cards-mail-link:hover { text-decoration: underline; }
   .qa-root .cards-detail .cards-mail-heading { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: .82rem; }
+  /* 카드 머리: 기간 문장, 시간 막대(사람 탭과 같은 컴포넌트), 참여자. 막대 색은 화면 테마 토큰을 따른다. */
+  .cards-detail {
+    --strip-ink: var(--primary);
+    --strip-extra: var(--cards-accent);
+    --strip-line: var(--border);
+    --strip-quiet: var(--muted-foreground);
+    --strip-gap: 12px;
+    --strip-height: 56px;
+  }
+  .dark .cards-detail { --strip-ink: oklch(0.72 0.11 172); }
+  /* 다음 묶음 불러오기: 글자처럼 보이던 단추를 다른 화면의 더 보기 단추와 맞춘다. */
+  .cards-workspace .cards-more {
+    display: block; margin: 12px auto 4px; padding: 6px 14px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--card); color: var(--foreground); font: inherit; font-size: .82rem; font-weight: 550; cursor: pointer;
+  }
+  .cards-workspace .cards-more:hover { background: var(--accent); }
+  .dark .cards-detail .hint { color: var(--foreground); background: color-mix(in oklab, var(--cards-accent) 20%, var(--card)); }
+  .qa-root .cards-detail header h3 { margin-bottom: 2px; }
+  .qa-root .cards-detail header .cards-story { max-width: 62ch; font-size: .9rem; line-height: 1.6; word-break: keep-all; }
+  .qa-root .cards-detail header .cards-participants {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin-top: 12px; line-height: 1.55; word-break: keep-all;
+  }
+  .cards-participants-label { flex: none; color: var(--muted-foreground); font-size: .8rem; font-weight: 600; }
+  .cards-participants-more {
+    padding: 0; border: 0; background: none; color: var(--muted-foreground); font: inherit; font-size: .82rem;
+    text-decoration: underline; text-underline-offset: 3px; cursor: pointer;
+  }
+  .cards-participants-more:hover { color: var(--foreground); }
+  .qa-root .cards-detail header .cards-made { font-size: .8rem; }
+  .qa-root .cards-detail .cards-mails > li { transition: background-color .6s ease; border-radius: 6px; }
+  .qa-root .cards-detail .cards-mails > li.cards-mail-picked { background: color-mix(in oklab, var(--primary) 12%, var(--card)); }
   .qa-root .cards-ai-notice {
     margin-bottom: 12px;
     padding: 7px 10px;
