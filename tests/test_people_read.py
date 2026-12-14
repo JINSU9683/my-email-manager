@@ -469,3 +469,40 @@ def test_llm_stage_listed(tmp_path: Path) -> None:
     assert stages["person_card"].endpoint == stages["thread_card"].endpoint
     assert stages["person_card"].model == stages["thread_card"].model
     assert STAGE_LABELS["person_card"] == "인물 카드"
+
+
+def test_stored_signature_fields_fill_org_dept_title(store: Store) -> None:
+    """서명 칸 표(signature_fields)의 회사·팀·직책이 칸 그대로 카드와 목록에 실린다."""
+    me = frozenset({"me@x.example"})
+    signature = "김도윤 책임연구원\n볼트모빌리티㈜ | 파워트레인시험팀"
+    with store.batch() as conn:
+        _seed_mail(
+            conn,
+            1,
+            sender=("김도윤", "kim@x.example"),
+            to=(("나", "me@x.example"),),
+            date="2026-08-01T09:00:00Z",
+            thread_id=1,
+            signature=signature,
+        )
+        sig_hash = conn.execute(
+            "SELECT sig_hash FROM contact_signature WHERE address='kim@x.example'"
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO signature_fields(sig_hash,org,dept,title,method,status,updated_at)"
+            " VALUES (?,?,?,?,'llm','done','2026-08-02T00:00:00Z')",
+            (sig_hash, "볼트모빌리티㈜", "파워트레인시험팀", "책임연구원"),
+        )
+
+    reader = PeopleReader(store.writer, me, min_direct=5)
+    card = reader.card("kim@x.example")
+    assert card is not None
+    assert (card.summary.org, card.summary.dept, card.summary.title) == (
+        "볼트모빌리티㈜",
+        "파워트레인시험팀",
+        "책임연구원",
+    )
+    assert [(h.team, h.title) for h in card.history] == [("볼트모빌리티㈜ 파워트레인시험팀", "책임연구원")]
+    items, _ = reader.list("", "direct", None)
+    listed = {p.address: p for p in items}
+    assert (listed["kim@x.example"].org, listed["kim@x.example"].title) == ("볼트모빌리티㈜", "책임연구원")

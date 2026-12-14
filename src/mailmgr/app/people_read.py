@@ -155,7 +155,11 @@ class PeopleReader:
         """주소 → [(칸, first_at, last_at, mail_id, sender_name)]."""
         from_sql, where_sql = eligible_sent_from(self.conn, self.cutoff)
         has_fields = _has_table(self.conn, "signature_fields")
-        cols = "f.org,f.dept,f.title,f.sig_hash IS NOT NULL" if has_fields else "'','','',0"
+        cols = (
+            "f.org AS f_org,f.dept AS f_dept,f.title AS f_title,f.sig_hash IS NOT NULL AS has_fields"
+            if has_fields
+            else "'' AS f_org,'' AS f_dept,'' AS f_title,0 AS has_fields"
+        )
         join_f = " LEFT JOIN signature_fields f ON f.sig_hash=cs.sig_hash" if has_fields else ""
         wanted = list(addresses) if addresses is not None else None
         if wanted is not None and not wanted:
@@ -182,8 +186,9 @@ class PeopleReader:
         for row in self.conn.execute(sql, wanted or []):
             addr = str(row["address"])
             names = contact_names.get(addr, ())
-            if row[8]:
-                fields = SignatureFields(row[5] or "", row[6] or "", row[7] or "")
+            # 열 번호가 아니라 이름으로 읽는다(보낸 사람 이름 열이 끼어 칸이 한 칸씩 밀린 적이 있다).
+            if row["has_fields"]:
+                fields = SignatureFields(row["f_org"] or "", row["f_dept"] or "", row["f_title"] or "")
             else:
                 fields = split_signature_rule(str(row["signature"]), names)
             sender_name = str(row["sender_name"] or "").strip() or (names[0] if names else "")
