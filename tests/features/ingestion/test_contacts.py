@@ -141,3 +141,57 @@ def test_backfill_fills_existing_mails_once(store: Store) -> None:
     with store.batch() as conn:
         assert backfill_contacts(conn) == 0
     assert len(_contacts(store.writer)) == 2
+
+
+def test_first_at_tracks_earliest_use(store: Store) -> None:
+    sig = "김도윤 드림\n\n볼트모빌리티㈜ 파워트레인시험팀 선임연구원"
+    with store.batch() as conn:
+        _mail(conn, 1, ("김도윤", "kim@x.example"), signature=sig, date="2026-04-10T09:00:00Z")
+        _mail(conn, 2, ("김도윤", "kim@x.example"), signature=sig, date="2026-06-15T09:00:00Z")
+        _mail(conn, 3, ("김도윤", "kim@x.example"), signature=sig, date="2026-08-20T09:00:00Z")
+        # 마지막(3) → 가장 이름(1) → 가운데(2) 순으로 저장해도
+        # first_at은 가장 이른 날짜, last_at은 가장 늦은 날짜다.
+        refresh_contacts(conn, 3)
+        refresh_contacts(conn, 1)
+        refresh_contacts(conn, 2)
+        row = conn.execute(
+            "SELECT first_at, last_at, mail_id FROM contact_signature WHERE address='kim@x.example'"
+        ).fetchone()
+        assert row is not None
+        assert row["first_at"] == "2026-04-10T09:00:00Z"
+        assert row["last_at"] == "2026-08-20T09:00:00Z"
+        assert int(row["mail_id"]) == 3
+
+
+def test_backfill_first_at(tmp_path: Path) -> None:
+    # 마이그레이션 11까지만 적용한 기존 DB에 서명과 메일을 넣고, 12를 적용하면 first_at이 채워진다.
+    old_migrations = [m for m in INGESTION_MIGRATIONS if m.version <= 11]
+    sig = "김도윤 드림\n\n볼트모빌리티㈜ 파워트레인시험팀 선임연구원"
+    digest = signature_hash(sig)
+    s = Store(tmp_path / "legacy")
+    try:
+        s.migrate([*CORE_MIGRATIONS, *old_migrations])
+        with s.batch() as conn:
+            _mail(conn, 1, ("김도윤", "kim@x.example"), signature=sig, date="2026-04-01T00:00:00Z")
+            _mail(conn, 2, ("김도윤", "kim@x.example"), signature=sig, date="2026-07-01T00:00:00Z")
+            _mail(conn, 3, ("박서연", "park@x.example"), signature="", date="2026-05-01T00:00:00Z")
+            conn.execute(
+                "INSERT INTO contact_signature(address,sig_hash,signature,last_at,mail_id)"
+                " VALUES ('kim@x.example',?,?,?,2)",
+                (digest, sig, "2026-07-01T00:00:00Z"),
+            )
+            # 본문 서명과 해시가 맞지 않아 메일에서 못 찾는 경우 last_at을 쓴다.
+            conn.execute(
+                "INSERT INTO contact_signature(address,sig_hash,signature,last_at,mail_id)"
+                " VALUES ('park@x.example','missing-hash','박서연 팀장',?,3)",
+                ("2026-05-01T00:00:00Z",),
+            )
+        s.migrate([*CORE_MIGRATIONS, *INGESTION_MIGRATIONS])
+        rows = {
+            str(r["address"]): (r["first_at"], r["last_at"])
+            for r in s.writer.execute("SELECT address, first_at, last_at FROM contact_signature")
+        }
+        assert rows["kim@x.example"] == ("2026-04-01T00:00:00Z", "2026-07-01T00:00:00Z")
+        assert rows["park@x.example"] == ("2026-05-01T00:00:00Z", "2026-05-01T00:00:00Z")
+    finally:
+        s.close()

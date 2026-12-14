@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from mailmgr.core.store.db import Migration
+from mailmgr.features.ingestion.contacts import backfill_signature_first_at
 from mailmgr.features.ingestion.signature_images import backfill_signature_images
 
 INGESTION_MIGRATIONS = [
@@ -390,5 +391,17 @@ CREATE VIEW content_attachment AS
     );
 """,
         backfill_signature_images,
+    )
+)
+
+INGESTION_MIGRATIONS.append(
+    Migration(
+        "ingestion",
+        12,
+        """
+-- 인물 카드 이력 표에서 서명을 처음 쓴 때를 보이려고 first_at을 더한다(설계: person-card-design.md 2절).
+ALTER TABLE contact_signature ADD COLUMN first_at TEXT;
+""",
+        backfill_signature_first_at,
     )
 )

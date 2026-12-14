@@ -54,11 +54,22 @@ def _upsert_signature(conn: sqlite3.Connection, mail_id: int) -> None:
     if not own:
         return
     conn.execute(
-        "INSERT INTO contact_signature(address,sig_hash,signature,last_at,mail_id) VALUES (?,?,?,?,?)"
-        " ON CONFLICT(address,sig_hash) DO UPDATE SET signature=excluded.signature,"
-        " last_at=excluded.last_at, mail_id=excluded.mail_id"
-        " WHERE COALESCE(excluded.last_at,'')>=COALESCE(contact_signature.last_at,'')",
-        (address, digest, signature, at, mail_id),
+        "INSERT INTO contact_signature(address,sig_hash,signature,first_at,last_at,mail_id)"
+        " VALUES (?,?,?,?,?,?)"
+        " ON CONFLICT(address,sig_hash) DO UPDATE SET"
+        " signature=CASE WHEN COALESCE(excluded.last_at,'')>=COALESCE(contact_signature.last_at,'')"
+        "  THEN excluded.signature ELSE contact_signature.signature END,"
+        " last_at=CASE WHEN COALESCE(excluded.last_at,'')>=COALESCE(contact_signature.last_at,'')"
+        "  THEN excluded.last_at ELSE contact_signature.last_at END,"
+        " mail_id=CASE WHEN COALESCE(excluded.last_at,'')>=COALESCE(contact_signature.last_at,'')"
+        "  THEN excluded.mail_id ELSE contact_signature.mail_id END,"
+        " first_at=CASE"
+        "  WHEN excluded.first_at IS NOT NULL AND excluded.first_at<>'' AND ("
+        "   contact_signature.first_at IS NULL OR contact_signature.first_at=''"
+        "   OR excluded.first_at<contact_signature.first_at"
+        "  ) THEN excluded.first_at"
+        "  ELSE contact_signature.first_at END",
+        (address, digest, signature, at, at, mail_id),
     )
 
 
@@ -99,3 +110,43 @@ def backfill_contacts(conn: sqlite3.Connection) -> int:
     ).fetchall():
         _upsert_signature(conn, int(mail_id))
     return int(conn.execute("SELECT COUNT(*) FROM contact").fetchone()[0])
+
+
+def backfill_signature_first_at(conn: sqlite3.Connection) -> None:
+    """기존 contact_signature 행의 first_at을 메일에서 채운다. 못 찾으면 last_at을 쓴다."""
+    existing = {
+        (str(r[0]), str(r[1])): r[2]
+        for r in conn.execute("SELECT address,sig_hash,last_at FROM contact_signature")
+    }
+    if not existing:
+        return
+    earliest: dict[tuple[str, str], str] = {}
+    for address, at, sig in conn.execute(
+        "SELECT lower(m.sender_address),COALESCE(m.sent_at,m.received_at),b.signature_md"
+        " FROM mail m JOIN mail_body b ON b.mail_id=m.id"
+        " WHERE m.sender_address IS NOT NULL AND b.signature_md<>''"
+    ):
+        text = str(sig or "").strip()
+        if not text or not at:
+            continue
+        key = (str(address), signature_hash(text))
+        if key not in existing:
+            continue
+        ts = str(at)
+        prev = earliest.get(key)
+        if prev is None or ts < prev:
+            earliest[key] = ts
+    updates: list[tuple[str | None, str, str]] = []
+    for key, last_at in existing.items():
+        found = earliest.get(key)
+        if found is None:
+            first_at = str(last_at) if last_at is not None else None
+        elif last_at and str(last_at) < found:
+            first_at = str(last_at)
+        else:
+            first_at = found
+        updates.append((first_at, key[0], key[1]))
+    conn.executemany(
+        "UPDATE contact_signature SET first_at=? WHERE address=? AND sig_hash=?",
+        updates,
+    )
