@@ -2195,3 +2195,45 @@ def test_developer_call_values_use_actual_trace_api_and_keep_raw(screen, monkeyp
     raw = json.loads(view.locator("pre").inner_text())
     assert raw[-1]["result"] == result
     assert raw[-1]["args"] == {"mail_id": 23}
+
+
+@pytest.mark.usefixtures("developer_mode")
+@pytest.mark.parametrize("reconnect", ["stream", "reload", "polling"])
+def test_merged_fragments_render_like_fragments(screen, reconnect):
+    # 2026-12-14: 사건 500개를 넘으면 끝난 호출과(모자라면) 흐르는 호출의 조각을 합친다.
+    # 화면은 지금 코드 그대로 합친 사건을 조각 여럿과 같게 그려야 한다(SSE 유지·다시 열기·폴링).
+    s = screen
+    if reconnect == "polling":
+        s.page.route("**/api/qa/turns/*/events?*", lambda r: r.abort())
+    submit(s, finish=False)
+    thought = "".join(f"생각{n} " for n in range(5))
+    s.event(dict(type="model_start", stage="qa_main", call=1))
+    for n in range(5):
+        s.event(dict(type="thinking_delta", call=1, attempt=1, text=f"생각{n} "))
+    s.event(dict(type="model_end", stage="qa_main", call=1, status="ok"))
+    for n in range(520):  # 상한을 넘겨 끝난 호출의 생각 조각을 합치게 한다
+        s.event(dict(type="subagent_text", parent_id="none", text=f"채움{n}"))
+    body = "".join(f"{n}," for n in range(600))
+    s.event(dict(type="model_start", stage="qa_main", call=2))
+    process = s.page.locator(".qa-process")
+    for n in range(300):
+        s.event(dict(type="assistant_delta", call=2, attempt=2, text=f"{n},"))
+    # 화면이 앞 절반을 받은 뒤(커서가 흐르는 호출의 조각 가운데) 나머지로 상한을 넘겨 합치게 한다.
+    s.expect(process.locator(".qa-assistant-text")).to_have_text(body[: body.index("300,")], timeout=15000)
+    for n in range(300, 600):
+        s.event(dict(type="assistant_delta", call=2, attempt=2, text=f"{n},"))
+    if reconnect == "reload":
+        s.page.reload()
+    s.expect(process.locator(".qa-assistant-text")).to_have_text(body, timeout=15000)
+    block = process.locator(".qa-thinking")
+    s.expect(block).to_have_count(1)
+    block.get_by_role("button").click()
+    s.expect(block.locator(".qa-thinking-body")).to_have_text(thought)
+    s.event(dict(type="model_end", stage="qa_main", call=2, status="ok"))
+    s.release.set()
+    s.expect(s.page.locator(".qa-answer")).to_be_visible()
+    s.page.reload()
+    block = s.page.locator(".qa-process .qa-thinking")
+    s.expect(block).to_have_count(1)
+    block.get_by_role("button").click()
+    s.expect(block.locator(".qa-thinking-body")).to_have_text(thought)

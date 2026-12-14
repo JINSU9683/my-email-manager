@@ -47,7 +47,7 @@ from mailmgr.features.qa.compact import (
 from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
-from mailmgr.features.qa.events import EventBuffer
+from mailmgr.features.qa.events import EventBuffer, cursor_events
 from mailmgr.features.qa.failure import Failure, classify
 from mailmgr.features.qa.graph import ObservedLlm, RunResult, main_addendum, run
 from mailmgr.features.qa.ports import DEFAULT_RATIO, ContextConfig, Deps, MainContext, QaReadPort, TokenUsage
@@ -517,7 +517,7 @@ class QaRunner:
             )
             self._enqueue(conversation_id, execution)
 
-    def compaction_status(self, conversation_id: int) -> dict[str, Any] | None:
+    def compaction_status(self, conversation_id: int, after: int = 0) -> dict[str, Any] | None:
         with self.lock:
             execution = self._manual.get(conversation_id)
             if execution is None:
@@ -525,7 +525,7 @@ class QaRunner:
             return {
                 "status": "done" if execution.events.finished else "running",
                 "stage": execution.stage,
-                **execution.events.snapshot(),
+                **execution.events.snapshot(after),
             }
 
     def stop_compaction(self, conversation_id: int) -> bool:
@@ -1247,7 +1247,7 @@ class QaRunner:
                             tid,
                             result.answer,
                             mail_exists=exists,
-                            process={**result.process, **execution.events.snapshot()},
+                            process={**result.process, **execution.events.record()},
                             main_calls=result.main_calls,
                             llm_calls=result.llm_calls,
                             research_count=result.research_count,
@@ -1462,7 +1462,7 @@ class QaRunner:
                 persistence.fail_turn(conn, tid, "internal", tokens=execution.tokens(), failure=failure)
                 turn = persistence.get_turn(conn, tid)
                 process = turn["process"] if turn else {}
-                persistence.save_process(conn, tid, {**process, **execution.events.snapshot()})
+                persistence.save_process(conn, tid, {**process, **execution.events.record()})
         except Exception as error:  # DB까지 막히면 다음 서버 시작의 중단 처리가 닫는다
             logger.warning("qa_turn_close_not_saved turn_id=%d exception=%s", tid, type(error).__name__)
 
@@ -1532,14 +1532,15 @@ class QaRunner:
                 process = turn["process"] if turn else {}
             if missing_sources:
                 process = {**process, "removed": []}
-            snapshot = execution.events.snapshot()
+            snapshot = execution.events.record()
             persistence.save_process(conn, execution.turn_id, {**process, **snapshot})
             if status != "done" and any(item.get("code") == "compact_failed" for item in snapshot["events"]):
                 persistence.save_notices(conn, execution.turn_id, ("compact_failed",))
             if execution.context is not None:
                 persistence.save_context(conn, execution.turn_id, execution.context)
 
-    def status(self, turn_id: int) -> dict[str, Any] | None:
+    def status(self, turn_id: int, after: int = 0) -> dict[str, Any] | None:
+        """턴 상태. `after`는 화면의 사건 커서다. 실행 중이면 합친 조각을 커서 뒤 글만 준다."""
         with self.lock:
             with closing(self._store()) as store, closing(store.reader()) as conn:
                 turn = persistence.get_turn(conn, turn_id)
@@ -1553,7 +1554,7 @@ class QaRunner:
                     stage=current.stage,
                     elapsed_s=monotonic() - current.started,
                     tokens=current.tokens().as_dict(),
-                    **current.events.snapshot(),
+                    **current.events.snapshot(after),
                 )
                 if current.context is not None:
                     turn["context"] = {"tokens": current.context.tokens, "limit": current.context.limit}
@@ -1562,8 +1563,13 @@ class QaRunner:
                 finished = datetime.fromisoformat(turn["finished_at"]) if turn["finished_at"] else started
                 turn.update(stage=turn["status"], elapsed_s=max(0.0, (finished - started).total_seconds()))
         if "events" not in turn:
+            parts: dict[str, Any] = {}
+            if after > 0:
+                with closing(self._store()) as store, closing(store.reader()) as conn:
+                    parts = persistence.event_parts(conn, turn_id)
             turn.update(
-                events=turn["process"].get("events", []), truncated=turn["process"].get("truncated", False)
+                events=cursor_events(turn["process"].get("events", []), parts, after),
+                truncated=turn["process"].get("truncated", False),
             )
         return turn
 

@@ -137,8 +137,8 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
         mail = get_store()
         return Store(mail.data_dir, db_file=CHAT_DB_FILE, config=mail.config)
 
-    def read_turn(tid: int) -> dict[str, Any]:
-        turn = get_runner().status(tid)
+    def read_turn(tid: int, after: int = 0) -> dict[str, Any]:
+        turn = get_runner().status(tid, after)
         if turn is None:
             raise _missing()
         store = get_store()
@@ -220,7 +220,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
 
     @router.get("/turns/{turn_id}")
     def turn(turn_id: Id, after: Annotated[int, Query(ge=0)] = 0) -> dict[str, Any]:
-        result = read_turn(turn_id)
+        result = read_turn(turn_id, after)
         result["events"] = [e for e in result["events"] if e["seq"] > after]
         return result
 
@@ -229,14 +229,14 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
         turn_id: Id, request: Request, after: Annotated[int | None, Query(ge=0)] = None
     ) -> StreamingResponse:
         runner = get_runner()
-        return event_stream(lambda: runner.status(turn_id), request, after)
+        return event_stream(lambda cursor: runner.status(turn_id, cursor), request, after)
 
     @router.get("/conversations/{conversation_id}/compact/events")
     def compaction_events(
         conversation_id: Id, request: Request, after: Annotated[int | None, Query(ge=0)] = None
     ) -> StreamingResponse:
         runner = get_runner()
-        return event_stream(lambda: runner.compaction_status(conversation_id), request, after)
+        return event_stream(lambda cursor: runner.compaction_status(conversation_id, cursor), request, after)
 
     @router.post("/conversations/{conversation_id}/compact/stop")
     def stop_compaction(conversation_id: Id) -> dict[str, bool]:
@@ -246,11 +246,10 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
         return {"stopped": runner.stop_compaction(conversation_id)}
 
     def event_stream(
-        status: Callable[[], dict[str, Any] | None], request: Request, after: int | None
+        status: Callable[[int], dict[str, Any] | None], request: Request, after: int | None
     ) -> StreamingResponse:
+        """status는 커서를 받아 그 뒤 사건을 준다(합친 조각은 커서 뒤 글만, 2026-12-14)."""
         nonlocal connections
-        if status() is None:
-            raise _missing()
         if after is None:
             try:
                 after = max(0, int(request.headers.get("Last-Event-ID", "0")))
@@ -259,6 +258,8 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
                     422,
                     [{"loc": ["header", "Last-Event-ID"], "msg": "invalid_sequence", "type": "value_error"}],
                 ) from None
+        if status(after) is None:
+            raise _missing()
         with connection_lock:
             if connections >= 4:
                 raise HTTPException(429, "event_connections_limit")
@@ -278,7 +279,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             try:
                 while not await request.is_disconnected():
                     # 스트림 본문은 이벤트 루프에서 돈다. 상태 읽기는 DB를 열고 실행기 잠금을 기다린다.
-                    turn = await asyncio.to_thread(status)
+                    turn = await asyncio.to_thread(status, cursor)
                     if turn is None:
                         return
                     for value in turn["events"]:

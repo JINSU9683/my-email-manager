@@ -502,6 +502,8 @@ def get_turn(conn: sqlite3.Connection, turn_id: int) -> dict[str, Any] | None:
     for key in ("not_found", "notices", "process", "answer_units"):
         result[key] = json.loads(result[key])
     result["failure"] = json.loads(result["failure"]) if result.get("failure") else None
+    # 합친 조각의 위치는 커서 잘라 내기 전용이라 턴 읽기에는 내보내지 않는다(event_parts로 따로 읽음).
+    result["process"].pop("event_parts", None)
     upgrade_explore_trace(result["process"])
     result["tokens"] = TokenUsage(
         result.pop("input_tokens"), result.pop("cached_input_tokens"), result.pop("output_tokens")
@@ -570,6 +572,13 @@ def delete_conversation(conn: sqlite3.Connection, conversation_id: int) -> list[
         ]
         conn.execute("DELETE FROM qa_conversation WHERE id=?", (conversation_id,))
     return ids
+
+
+def event_parts(conn: sqlite3.Connection, turn_id: int) -> dict[str, Any]:
+    """저장된 턴의 합친 조각 위치(없으면 빈 사전)."""
+    sql = "SELECT json_extract(process,'$.event_parts') FROM qa_turn WHERE id=?"
+    row = conn.execute(sql, (turn_id,)).fetchone()
+    return json.loads(row[0]) if row and row[0] else {}
 
 
 def last_done_turn(
