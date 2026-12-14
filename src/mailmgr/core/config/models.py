@@ -5,6 +5,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from mailmgr.core.file_skip import normalize_extensions
+
 
 class ConfigModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -48,6 +50,12 @@ class Attachments(ConfigModel):
     # 옛 attachments.office는 불리언·객체 양쪽을 손실 없이 내보낸다.
     office: JsonValue = None
     office_enabled: bool | None = None
+    skip_extensions: list[str] = Field(default_factory=list)
+
+    @field_validator("skip_extensions")
+    @classmethod
+    def normalized_skip_extensions(cls, value: list[str]) -> list[str]:
+        return normalize_extensions(value)
 
 
 class EndpointDocument(ConfigModel):

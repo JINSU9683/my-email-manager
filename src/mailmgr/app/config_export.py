@@ -22,6 +22,7 @@ SETTING_KEYS = (
     "mailbox.show_interpretation_pending",
     "attachments.office",
     "attachments.office_enabled",
+    "attachments.skip_extensions",
     "interpretation.window",
 )
 

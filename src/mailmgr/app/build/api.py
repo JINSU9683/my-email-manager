@@ -42,6 +42,13 @@ from mailmgr.core.config import ConfigStore
 from mailmgr.core.config.models import MAX_LANES
 from mailmgr.core.config.profile import load_profile
 from mailmgr.core.config.start_date import load_cutoff, load_start_date, save_start_date
+from mailmgr.core.file_skip import (
+    SKIP_SETTING,
+    SkipRule,
+    extension_counts,
+    normalize_extensions,
+    skip_rule,
+)
 from mailmgr.core.jobs.gpu import GpuUser
 from mailmgr.core.jobs.wait import rate_waits
 from mailmgr.core.llm import (
@@ -291,6 +298,15 @@ class ScheduleIn(BaseModel):
 
 class FallbackIn(BaseModel):
     enabled: bool
+
+
+class AttachmentSkipIn(BaseModel):
+    skip_extensions: list[str] = Field(default_factory=list, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_extensions(self) -> AttachmentSkipIn:
+        self.skip_extensions = normalize_extensions(self.skip_extensions)
+        return self
 
 
 class StartDateIn(BaseModel):
@@ -1124,6 +1140,35 @@ def make_router(
     def save_office_settings(body: FallbackIn) -> dict[str, bool]:
         get_store().config.set(OFFICE_SETTING, body.enabled)
         return {"enabled": body.enabled}
+
+    @r.get("/settings/attachments")
+    def attachment_settings() -> dict[str, Any]:
+        return read(
+            lambda store: {
+                "skip_extensions": sorted(skip_rule(store.config).extensions),
+                "counts": extension_counts(store.writer),
+            }
+        )
+
+    @r.put("/settings/attachments")
+    def save_attachment_settings(body: AttachmentSkipIn) -> dict[str, Any]:
+        config = get_store().config
+        old_rule = skip_rule(config)
+        new_exts = body.skip_extensions
+        new_rule = SkipRule(frozenset(new_exts))
+        config.set(SKIP_SETTING, new_exts)
+
+        def summarize(store: _ReadOnlyStore) -> dict[str, Any]:
+            old_hashes = old_rule.skipped_hashes(store.writer)
+            new_hashes = new_rule.skipped_hashes(store.writer)
+            return {
+                "skip_extensions": new_exts,
+                "counts": extension_counts(store.writer),
+                "newly_skipped": len(new_hashes - old_hashes),
+                "reopened": len(old_hashes - new_hashes),
+            }
+
+        return read(summarize)
 
     @r.get("/settings/interpretation-window")
     def interpretation_window() -> dict[str, str]:
