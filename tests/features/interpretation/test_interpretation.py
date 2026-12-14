@@ -234,6 +234,7 @@ def test_upgrade_does_not_reinterpret_existing_mails(relation_store: Store) -> N
         ("interpretation", 8),
         ("interpretation", 9),
         ("interpretation", 10),
+        ("interpretation", 11),
     ]
     value = mail_input(c, 1, "indexed")
     assert value is not None and value.input_hash == previous_hash

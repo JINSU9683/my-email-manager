@@ -267,3 +267,34 @@ END;
 """,
     )
 )
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        namespace="interpretation",
+        version=11,
+        sql="""
+-- 상세 인물 카드(설계: design-docs/person-card-design.md 3절).
+CREATE TABLE person_card (
+ address TEXT PRIMARY KEY,
+ status TEXT NOT NULL CHECK (status IN ('done', 'failed')),
+ summary_md TEXT NOT NULL DEFAULT '',
+ covered_mail_id INTEGER NOT NULL DEFAULT 0,
+ input_hash TEXT NOT NULL DEFAULT '',
+ model TEXT,
+ ai_run_id INTEGER REFERENCES ai_run(id),
+ format INTEGER NOT NULL DEFAULT 1,
+ hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+ created_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL
+);
+CREATE TABLE person_card_role (
+ address TEXT NOT NULL REFERENCES person_card(address) ON DELETE CASCADE,
+ thread_id INTEGER NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+ role TEXT NOT NULL DEFAULT '',
+ updated_mail_id INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY (address, thread_id)
+);
+CREATE INDEX person_card_role_thread ON person_card_role(thread_id);
+""",
+    )
+)

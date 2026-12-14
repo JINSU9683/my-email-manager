@@ -276,7 +276,7 @@ def test_migration_10_raises_summary_limit_to_150_and_preserves_rows_and_trigger
                 ("가" * 120,),
             )
 
-        assert store.migrate(MIGRATIONS) == [("interpretation", 10)]
+        assert store.migrate(MIGRATIONS) == [("interpretation", 10), ("interpretation", 11)]
         assert c.execute("PRAGMA foreign_key_check").fetchall() == []
         assert tuple(
             c.execute(

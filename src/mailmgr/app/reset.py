@@ -97,6 +97,8 @@ DROP_TABLES = frozenset(
         "mail_fts",
         "mail_interpretation",
         "mail_marker",
+        "person_card",
+        "person_card_role",
         "person_fts",
         "person_index",
         "person_vec",

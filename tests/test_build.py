@@ -45,6 +45,7 @@ def test_build_queue_order_and_fresh_handlers(tmp_path: Path) -> None:
         *WAVE_PIPELINE,
         "interpretation.recent",
         "interpretation.signatures",
+        "interpretation.person_cards",
         "ingestion.okf_render",
         "search.index",
     ]
@@ -363,9 +364,8 @@ def test_build_api_routes_and_confirmed_rebuild(tmp_path: Path, monkeypatch: pyt
             time.sleep(0.01)
         assert builds[0]["state"] == "done"
         # 초기 적재는 첫 배치로 끝나며 해석·정리 단계는 다음 정기 실행이 맡는다.
-        assert [s["kind"] for s in builds[0]["steps"]] == [
-            name for name in PIPELINE if name not in {"interpretation.recent", "interpretation.signatures"}
-        ]
+        deferred = {"interpretation.recent", "interpretation.signatures", "interpretation.person_cards"}
+        assert [s["kind"] for s in builds[0]["steps"]] == [name for name in PIPELINE if name not in deferred]
         assert builds[0]["pausing"] is False
         assert client.get(f"/api/builds/{bid}/failures").json() == {"items": []}
         assert client.post(f"/api/builds/{bid}/retry", json={}).status_code == 409
@@ -769,8 +769,13 @@ def test_ai_now_sync_passes_ignore_window(tmp_path: Path) -> None:
     assert _ai_steps(store, now) == [
         ("interpretation.recent", {"ignore_window": True}),
         ("interpretation.signatures", {"ignore_window": True}),
+        ("interpretation.person_cards", {"ignore_window": True}),
     ]
-    assert _ai_steps(store, plain) == [("interpretation.recent", {}), ("interpretation.signatures", {})]
+    assert _ai_steps(store, plain) == [
+        ("interpretation.recent", {}),
+        ("interpretation.signatures", {}),
+        ("interpretation.person_cards", {}),
+    ]
     store.close()
 
 

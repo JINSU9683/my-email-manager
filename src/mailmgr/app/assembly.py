@@ -16,10 +16,12 @@ from mailmgr.app.config import Settings
 from mailmgr.app.config_export import export_legacy
 from mailmgr.app.gpu import remember_ollama
 from mailmgr.app.interpretation import load_parallel, load_schedule
+from mailmgr.app.people_api import load_people_settings
 from mailmgr.app.schema import APP_MIGRATIONS
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.viewer_settings import viewer_settings
 from mailmgr.core.config import ConfigStore, config_store, default_config_store
+from mailmgr.core.config.profile import load_profile
 from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.core.embedding import check_model
 from mailmgr.core.file_skip import skip_rule
@@ -49,6 +51,7 @@ from mailmgr.features.ingestion.read import MailReader
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 from mailmgr.features.interpretation.adapters.ollama import unload
 from mailmgr.features.interpretation.okf import ThreadCardWriter
+from mailmgr.features.interpretation.person_cards import PERSON_CARDS, PersonCardsJob
 from mailmgr.features.interpretation.recent import RECENT, RecentJob
 from mailmgr.features.interpretation.schema import INTERPRETATION_MIGRATIONS
 from mailmgr.features.interpretation.service import (
@@ -432,6 +435,16 @@ def handlers(
         SIGNATURES: SignaturesJob(
             llm,
             release_checked,
+            window=schedule,
+            acquire_model=acquire_ollama,
+        ),
+        PERSON_CARDS: PersonCardsJob(
+            llm,
+            release_checked,
+            owners=lambda: load_profile(store.config).addresses,
+            min_direct=lambda: load_people_settings(store.config).detail_min_direct,
+            input_chars=lambda: load_people_settings(store.config).input_chars,
+            cutoff=partial(load_cutoff, store.config),
             window=schedule,
             acquire_model=acquire_ollama,
         ),

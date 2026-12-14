@@ -132,6 +132,18 @@ def default_stages() -> dict[str, StageConfig]:
             response_format="json",
         ),
         StageConfig(
+            "person_card",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("person_card"),
+            retry_prompt=package_prompt("person_card.retry"),
+            max_tokens=2048,
+            num_ctx=16384,
+            retry_thinking=True,
+            thinking=False,
+            response_format="json",
+        ),
+        StageConfig(
             "thread_card",
             "ollama",
             "gemma4:e4b",

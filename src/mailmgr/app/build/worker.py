@@ -49,12 +49,15 @@ PIPELINE = (
     "attachments.lineage",
     "interpretation.recent",
     "interpretation.signatures",
+    "interpretation.person_cards",
     "ingestion.okf_render",
     "search.index",
 )
-# 해석 단계(최근 메일·서명 정리)는 물결이 모두 끝난 뒤 한 번 돈다.
+# 해석 단계(최근 메일·서명 정리·인물 카드)는 물결이 모두 끝난 뒤 한 번 돈다.
 WAVE_PIPELINE = tuple(
-    name for name in PIPELINE if name not in {"interpretation.recent", "interpretation.signatures"}
+    name
+    for name in PIPELINE
+    if name not in {"interpretation.recent", "interpretation.signatures", "interpretation.person_cards"}
 )
 WAVE_SIZES = {"initial": 200, "pst_add": 200, "hourly": 50, "nightly": 200, "sync": 200}
 Factory = Callable[[Store, Settings], Mapping[str, JobHandler]]
@@ -843,6 +846,7 @@ class BuildWorker:
                     steps = [
                         ("interpretation.recent", interpretation_params),
                         ("interpretation.signatures", interpretation_params),
+                        ("interpretation.person_cards", interpretation_params),
                         ("ingestion.okf_render", {}),
                         ("search.index", {}),
                     ]
