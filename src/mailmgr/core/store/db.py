@@ -252,8 +252,9 @@ class Store:
         )
         done = {(r["namespace"], r["version"]) for r in conn.execute("SELECT * FROM schema_migration")}
         applied: list[tuple[str, int]] = []
-        # FK가 있는 기능 표를 재구성할 때도 참조 대상 작업 표가 먼저 존재해야 한다.
-        for m in sorted(migrations, key=lambda m: (m.namespace != "core", m.namespace, m.version)):
+        # FK·뷰가 있는 기능 표를 재구성할 때도 참조 대상 표가 먼저 존재해야 한다(core 먼저, 그다음 호출 순서).
+        ns_order = {ns: i for i, ns in enumerate(dict.fromkeys(m.namespace for m in migrations))}
+        for m in sorted(migrations, key=lambda m: (m.namespace != "core", ns_order[m.namespace], m.version)):
             if (m.namespace, m.version) in done:
                 continue
             with self.batch() as tx:

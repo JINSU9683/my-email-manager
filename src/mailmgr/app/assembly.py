@@ -41,6 +41,7 @@ from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
 from mailmgr.features.attachments.service import (
     EXTRACT,
     ExtractJob,
+    recompute_archive_selections,
 )
 from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
 from mailmgr.features.ingestion.okf import OKF_RENDER, BlobText, OkfRenderJob
@@ -291,11 +292,19 @@ def handlers(
         "SELECT value FROM setting WHERE key='attachments.skip_last'"
     ).fetchone()
     previous_skip = set(json.loads(previous_skip_row[0])) if previous_skip_row else set()
-    if previous_skip - skip_snapshot.extensions:
-        # 다시 허용된 확장자가 있으면 추출·Office 대기를 다시 연다.
+    selection_changed = (
+        recompute_archive_selections(store.writer, skip_snapshot)
+        if previous_skip != skip_snapshot.extensions
+        else 0
+    )
+    if previous_skip - skip_snapshot.extensions or selection_changed:
+        # 다시 허용된 확장자나 압축 안 파일 선택 변화가 있으면 추출·Office 대기를 다시 연다.
         store.writer.execute(
             "DELETE FROM job_mail_done WHERE stage IN ('attachments.extract', 'attachments.office')"
         )
+    if previous_skip - skip_snapshot.extensions:
+        # 다시 허용된 압축 확장자가 있을 수 있으므로 기존 unsupported 압축 검사를 한 번 더 연다.
+        store.writer.execute("DELETE FROM setting WHERE key='archive.backfill_opener_version'")
     if previous_skip != skip_snapshot.extensions:
         # 거르기 설정이 바뀌면 색인과 OKF 문서가 새 설정을 반영하게 대기를 연다.
         store.writer.execute("DELETE FROM job_mail_done WHERE stage IN ('search.index', 'ingestion.okf')")

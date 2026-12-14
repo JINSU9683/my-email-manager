@@ -126,4 +126,47 @@ CREATE TABLE doc_version (
 CREATE INDEX doc_version_family ON doc_version(family_id, ordinal);
 """,
     ),
+    Migration(
+        namespace="attachments",
+        version=5,
+        sql="""
+CREATE TABLE archive (
+    blob_hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'encrypted', 'partial', 'too_large', 'failed')),
+    depth INTEGER NOT NULL DEFAULT 0,
+    member_count INTEGER NOT NULL DEFAULT 0,
+    opener_version INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE archive_member (
+    archive_hash TEXT NOT NULL REFERENCES archive(blob_hash) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    member_hash TEXT,
+    size INTEGER,
+    status TEXT NOT NULL
+        CHECK (status IN ('ok', 'encrypted', 'too_large', 'failed', 'nested', 'not_selected')),
+    PRIMARY KEY (archive_hash, ordinal)
+);
+CREATE INDEX archive_member_hash ON archive_member(member_hash);
+CREATE VIEW content_archive_member AS
+    SELECT
+        a.mail_id,
+        a.id AS attachment_id,
+        m.archive_hash,
+        m.ordinal,
+        m.path,
+        CASE
+            WHEN COALESCE(a.filename, '') != '' THEN a.filename || '/' || m.path
+            ELSE m.path
+        END AS display_path,
+        m.member_hash,
+        m.size,
+        m.status
+    FROM content_attachment a
+    JOIN archive_member m ON m.archive_hash = a.blob_hash
+    WHERE a.is_inline = 0;
+""",
+    ),
 ]

@@ -39,26 +39,35 @@ def office_pending(
         skip_set = frozenset(skipped)
     elif skip is not None and skip.extensions and conn is not None:
         skip_set = skip.skipped_hashes(conn)
+    union_refs = (
+        "(SELECT a.blob_hash, a.filename FROM attachment a WHERE a.mail_id=m.id AND a.blob_hash IS NOT NULL"
+        " UNION SELECT am.member_hash AS blob_hash, am.path AS filename"
+        " FROM attachment a JOIN archive_member am ON am.archive_hash=a.blob_hash"
+        " WHERE a.mail_id=m.id AND a.is_inline=0 AND am.status='ok' AND am.member_hash IS NOT NULL)"
+    )
     if skip_set:
         return (
-            "EXISTS (SELECT 1 FROM attachment a JOIN attachment_text t ON t.blob_hash=a.blob_hash"  # noqa: S608
-            " WHERE a.mail_id=m.id AND t.status='needs_office'"
-            " AND a.blob_hash NOT IN (SELECT value FROM json_each(?))) AND (" + receipt + ")",
+            "EXISTS (SELECT 1 FROM " + union_refs + " refs"  # noqa: S608
+            " JOIN attachment_text t ON t.blob_hash=refs.blob_hash"
+            " WHERE t.status='needs_office'"
+            " AND refs.blob_hash NOT IN (SELECT value FROM json_each(?))) AND (" + receipt + ")",
             (json.dumps(sorted(skip_set)), *args),
         )
     if skip is not None and skip.extensions and conn is None and skipped is None:
         exts = sorted(skip.extensions)
-        name_checks = " OR ".join("lower(a.filename) LIKE ?" for _ in exts)
+        name_checks = " OR ".join("lower(refs.filename) LIKE ?" for _ in exts)
         like_args = tuple(f"%.{ext}" for ext in exts)
         return (
-            "EXISTS (SELECT 1 FROM attachment a JOIN attachment_text t ON t.blob_hash=a.blob_hash"  # noqa: S608
-            " WHERE a.mail_id=m.id AND t.status='needs_office'"
-            f" AND NOT (a.filename IS NOT NULL AND ({name_checks}))) AND (" + receipt + ")",
+            "EXISTS (SELECT 1 FROM " + union_refs + " refs"  # noqa: S608
+            " JOIN attachment_text t ON t.blob_hash=refs.blob_hash"
+            " WHERE t.status='needs_office'"
+            f" AND NOT (refs.filename IS NOT NULL AND ({name_checks}))) AND (" + receipt + ")",
             (*like_args, *args),
         )
     return (
-        "EXISTS (SELECT 1 FROM attachment a JOIN attachment_text t ON t.blob_hash=a.blob_hash"  # noqa: S608
-        " WHERE a.mail_id=m.id AND t.status='needs_office') AND (" + receipt + ")",
+        "EXISTS (SELECT 1 FROM " + union_refs + " refs"  # noqa: S608
+        " JOIN attachment_text t ON t.blob_hash=refs.blob_hash"
+        " WHERE t.status='needs_office') AND (" + receipt + ")",
         args,
     )
 
@@ -67,8 +76,11 @@ def _scope(mail_ids: list[int]) -> tuple[str, tuple[Any, ...]]:
     marks = ",".join("?" for _ in mail_ids)
     return (
         " AND blob_hash IN (SELECT blob_hash FROM attachment WHERE mail_id IN (" + marks + ")"  # noqa: S608
-        " UNION SELECT blob_hash FROM body_image WHERE mail_id IN (" + marks + "))",
-        (*mail_ids, *mail_ids),
+        " UNION SELECT blob_hash FROM body_image WHERE mail_id IN (" + marks + ")"
+        " UNION SELECT am.member_hash FROM attachment a JOIN archive_member am ON am.archive_hash=a.blob_hash"
+        " WHERE a.mail_id IN (" + marks + ") AND a.is_inline=0 AND am.status='ok'"
+        " AND am.member_hash IS NOT NULL)",
+        (*mail_ids, *mail_ids, *mail_ids),
     )
 
 
@@ -197,7 +209,9 @@ class OfficeJob:
         candidates = [
             office_format(row[0], r[0])
             for r in ctx.conn.execute(
-                "SELECT filename FROM attachment WHERE blob_hash=? ORDER BY id", (digest,)
+                "SELECT filename FROM attachment WHERE blob_hash=? UNION ALL"
+                " SELECT path FROM archive_member WHERE member_hash=? AND status='ok'",
+                (digest, digest),
             )
         ]
         target = next((value for value in candidates if value and available.get(value[0])), None)
@@ -301,8 +315,9 @@ class OfficeJob:
             candidates = [
                 office_format(row[0], r[0])
                 for r in ctx.conn.execute(
-                    "SELECT filename FROM attachment WHERE blob_hash=? ORDER BY id",
-                    (digest,),
+                    "SELECT filename FROM attachment WHERE blob_hash=? UNION ALL"
+                    " SELECT path FROM archive_member WHERE member_hash=? AND status='ok'",
+                    (digest, digest),
                 )
             ]
             target = next((t for t in candidates if t and available.get(t[0])), None)

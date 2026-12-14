@@ -60,6 +60,8 @@ DROP_TABLES = frozenset(
         "reset_mail_key",
         "reset_carry",
         "ai_run",
+        "archive",
+        "archive_member",
         "attachment",
         "attachment_interpretation",
         "attachment_text",
@@ -123,7 +125,13 @@ DROP_TABLES = frozenset(
         "triage_result",
     }
 )
-DROP_SETTINGS = frozenset({"schedule.hourly_skipped", "sync.last_notice_build"})
+DROP_SETTINGS = frozenset(
+    {
+        "schedule.hourly_skipped",
+        "sync.last_notice_build",
+        "archive.backfill_opener_version",
+    }
+)
 
 # 옮기는 순서(외래 키). 각 항목: 표, 행 조건, 열 바꾸기.
 _COPY: tuple[tuple[str, str, dict[str, str]], ...] = (
