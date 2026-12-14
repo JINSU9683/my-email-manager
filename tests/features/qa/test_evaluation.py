@@ -634,6 +634,55 @@ def test_timeout_of_one_question_does_not_stop_next_question(qa_store, monkeypat
         runner.close()
 
 
+def test_runner_time_limit_is_reported_as_timeout_with_failure_and_trace(qa_store, monkeypatch):
+    """마무리 여유까지 지나 러너가 멈춘 평가 문항은 internal이 아니라 시간 한도로 남는다(2026-12-14)."""
+    from mailmgr.features.qa import runner as runner_module
+
+    monkeypatch.setenv("MAILMGR_QA_TRACE", "failed")
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(tool("submit_answer", answer="", not_found=[])),
+        config=qa_store.config,
+    )
+    executions = []
+    original_execute, original_run = runner._execute, runner_module.run
+
+    def remember(execution, *args, **kwargs):
+        executions.append(execution)
+        return original_execute(execution, *args, **kwargs)
+
+    def run_past_limit(question_text, history, **kwargs):
+        runner._timeout(executions[-1])  # 강제 종료 타이머가 울린 상황
+        kwargs["check_cancel"]()  # 그래프가 다음 확인 지점에서 멈춘다
+        return original_run(question_text, history, **kwargs)
+
+    monkeypatch.setattr(runner, "_execute", remember)
+    monkeypatch.setattr(runner_module, "run", run_past_limit)
+    try:
+        with runner.reserve_evaluation():
+            row = evaluation.answer_question(question("late"), runner.run_once, lambda: False)
+    finally:
+        runner.close()
+    assert row is not None and row["error"] == "timeout"
+    assert row["failure"]["code"] == "turn.time_limit"
+    assert row["failure"]["exception"] == "TimeoutError" and row["failure"]["at"] not in ("", "-")
+    assert Path(row["trace"]).exists()
+
+
+def test_failure_outside_runner_keeps_exception_kind_and_location():
+    """러너 밖(평가 후처리 등)에서 난 예외도 종류·위치를 실패 줄에 남긴다. 메시지는 남기지 않는다."""
+
+    def broken(q, h):
+        raise KeyError("비밀 메일 글")
+
+    row = evaluation.answer_question(question("broken"), broken, lambda: False)
+    assert row is not None and row["error"] == "internal"
+    failure = row["failure"]
+    assert failure["code"] == "internal.exception" and failure["exception"] == "KeyError"
+    assert "broken" in failure["at"]
+    assert "비밀" not in json.dumps(row, ensure_ascii=False)
+
+
 class FakeJudge:
     def __init__(self, *verdicts):
         self.verdicts = list(verdicts)

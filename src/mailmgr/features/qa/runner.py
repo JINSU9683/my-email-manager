@@ -100,6 +100,8 @@ class _Execution:
     # 상세 기록과 실패 진단(기록을 꺼도 진단은 센다). 실패 원인은 끝낸 쪽이 남긴다.
     recorder: trace.Recorder | None = None
     failure: dict[str, Any] | None = None
+    # 강제 종료 타이머가 멈춘 실행. 중지(InterruptedError)가 아니라 시간 한도로 끝낸다.
+    timed_out: bool = False
     # 이 실행의 LLM 누적을 읽는 함수와 시작 시점 기준값. 같은 LLM 객체를 여러 실행이 써도 차이만 센다.
     usage: Callable[[], TokenUsage] | None = None
     baseline: TokenUsage = field(default_factory=TokenUsage)
@@ -172,6 +174,11 @@ def _failure(execution: "_Execution", exc: BaseException, code: str) -> dict[str
         causes=_failure_causes(exc),
         at=_failure_location(exc),
     ).as_dict()
+
+
+def failure_outside(exc: Exception) -> dict[str, Any]:
+    """러너 밖(평가 후처리 등)에서 난 예외의 실패 원인. 메시지 없이 종류·감싼 종류·위치만 남긴다."""
+    return classify(exc, error_code(exc), causes=_failure_causes(exc), at=_failure_location(exc)).as_dict()
 
 
 def _failure_location(exc: BaseException, frames: int = 6) -> str:
@@ -794,6 +801,7 @@ class QaRunner:
                 for current in (*self._requests.values(), *self._standalone.values(), *evaluation)
             ):
                 return
+            execution.timed_out = True
             execution.cancel.set()
             if execution.turn_id is None:
                 return
@@ -1057,34 +1065,18 @@ class QaRunner:
                 kept = execution.recorder.finish(end, failed=False)
                 self._note_trace(execution.recorder.size if kept is not None else 0)
             return done
-        except InterruptedError:
+        except InterruptedError as exc:
+            if execution.timed_out and execution.turn_id is None:
+                # 평가 문항의 강제 종료: 중지가 아니라 시간 한도다. 멈춘 자리를 위치로 남긴다.
+                limit = TimeoutError("timeout").with_traceback(exc.__traceback__)
+                self._fail_detached(execution, limit)
+                raise limit from None
             if execution.turn_id is None and execution.recorder is not None:
                 kept = execution.recorder.finish(self._end_entry(execution, "stopped"), failed=False)
                 self._note_trace(execution.recorder.size if kept is not None else 0)
             raise
         except Exception as exc:
-            code = "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
-            failure = _failure(execution, exc, code)
-            exc.qa_failure = failure  # type: ignore[attr-defined]
-            failed_recorder = execution.recorder
-            if failed_recorder is not None:
-                failed_recorder.record(
-                    dict(
-                        kind="error",
-                        span=failure["span"] or "turn",
-                        exception=type(exc).__name__,
-                        message=str(exc)[:2000],
-                        traceback="".join(traceback.format_exception(exc)),
-                        recovered=False,
-                    )
-                )
-                if execution.turn_id is None:
-                    path = failed_recorder.finish(
-                        self._end_entry(execution, "failed", error=code, failure=failure), failed=True
-                    )
-                    if path is not None:
-                        exc.qa_trace = str(path)  # type: ignore[attr-defined]
-                    self._note_trace(failed_recorder.size if path is not None else 0)
+            self._fail_detached(execution, exc)
             raise
         finally:
             question_cancelled.reset(cancel_token)
@@ -1092,6 +1084,32 @@ class QaRunner:
                 finished.set()
                 for timer in timers:
                     timer.cancel()
+
+    def _fail_detached(self, execution: _Execution, exc: Exception) -> None:
+        """턴 밖 실행(평가·실험)의 실패 원인을 예외에 붙이고, 상세 기록을 실패로 닫는다."""
+        code = "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
+        failure = _failure(execution, exc, code)
+        exc.qa_failure = failure  # type: ignore[attr-defined]
+        failed_recorder = execution.recorder
+        if failed_recorder is None:
+            return
+        failed_recorder.record(
+            dict(
+                kind="error",
+                span=failure["span"] or "turn",
+                exception=type(exc).__name__,
+                message=str(exc)[:2000],
+                traceback="".join(traceback.format_exception(exc)),
+                recovered=False,
+            )
+        )
+        if execution.turn_id is None:
+            path = failed_recorder.finish(
+                self._end_entry(execution, "failed", error=code, failure=failure), failed=True
+            )
+            if path is not None:
+                exc.qa_trace = str(path)  # type: ignore[attr-defined]
+            self._note_trace(failed_recorder.size if path is not None else 0)
 
     def _worker(self, execution: _Execution) -> None:
         tid = execution.turn_id

@@ -52,6 +52,7 @@ from mailmgr.core.llm.rate_limit import (
     RateLimiter,
     RateStats,
     TestStopped,
+    WaitDeadline,
     http_status,
 )
 from mailmgr.core.llm.runs import KeepsRuns, RunRow, insert_run
@@ -1051,12 +1052,22 @@ class LlmCall:
                     raise InterruptedError("stopped") from None
                 interrupted, status, error = True, "failed", "TestStopped"
             except RateLimited as exc:
+                limited: RateLimited | BudgetExhausted = exc
+                if self.server_wait and isinstance(exc, WaitDeadline):
+                    # 서버 대기를 빼고도 보내기 전에 마감이 지났다. 서버 거부가 아니라 예산이 끝난 호출이다.
+                    limited = BudgetExhausted("요청 대기 중 호출 마감")
                 if not stats.http_429_count:
                     # 보내기 전에 자리가 나지 않았다. 호출이 없었으므로 기록하지 않는다.
-                    exc.runs = sent
-                    raise
-                stop, status, error = exc, "failed", "RateLimited"
-                caught = exc
+                    limited.runs = sent
+                    if limited is exc:
+                        raise
+                    raise limited from None
+                stop, status, error = (
+                    limited,
+                    "failed",
+                    "RateLimited" if limited is exc else "BudgetExhausted",
+                )
+                caught = limited
             except Exception as exc:
                 caught = exc
                 streaming_fallback = isinstance(exc, _StreamingUnsupported)

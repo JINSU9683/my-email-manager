@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
+import io
 import json
 import logging
 import os
@@ -57,7 +58,15 @@ _QA_ENDPOINTS_HELP = (
 )
 
 
+def _tolerant_console() -> None:
+    """콘솔·파이프 인코딩(예: cp949)에 없는 글자는 바꿔 찍는다. 출력 글자 하나로 명령이 죽지 않게 한다."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper) and stream.errors == "strict":
+            stream.reconfigure(errors="replace")
+
+
 def main(argv: list[str] | None = None) -> None:
+    _tolerant_console()
     parser = argparse.ArgumentParser(prog="mailmgr")
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve", help="로컬 웹 서버 실행(127.0.0.1 전용)")

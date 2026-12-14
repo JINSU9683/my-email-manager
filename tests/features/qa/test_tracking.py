@@ -158,3 +158,21 @@ def test_cli_single_group_lists_flaky_and_wrong(tmp_path, capsys):
     assert "흔들림 1" in printed and "늘 틀림 1" in printed
     assert "Q1" in printed and "Q2" in printed
     assert r1.exists() and r2.exists()
+
+
+def test_cli_survives_console_without_unicode(tmp_path, monkeypatch):
+    """cp949 콘솔·파이프에 없는 글자(예: '−')가 있어도 명령이 죽지 않고 나머지 글은 그대로 나온다."""
+    import io
+    import sys
+
+    from mailmgr.app import cli
+
+    raw = io.BytesIO()
+    console = io.TextIOWrapper(raw, encoding="cp949", errors="strict", write_through=True)
+    monkeypatch.setattr(sys, "stdout", console)
+    base = write(tmp_path / "b.jsonl", [row("Q1", judged=True)])
+    new = write(tmp_path / "n.jsonl", [row("Q1", judged=False)])
+    cli.main(["qa", "track", "--base", str(base), "--new", str(new)])
+    console.flush()
+    printed = raw.getvalue().decode("cp949")
+    assert "비교(새 ? 기준)" in printed and "잃음 1" in printed
