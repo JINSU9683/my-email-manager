@@ -579,6 +579,19 @@ def _percentage(value: float | None) -> str:
     return "해당 없음" if value is None else f"{value:.1%}"
 
 
+def _unknown_accuracy(result: dict[str, Any]) -> str:
+    """모름 정확. 새 규칙(2026-12-14)이 있으면 그 값, 옛 규칙과 다르면 괄호로 함께 보인다."""
+    old = _percentage(result["unknown_accuracy"])
+    if "unknown_accuracy_v2" not in result:
+        return old
+    new = _percentage(result["unknown_accuracy_v2"])
+    return new + (f"(옛 규칙 {old})" if new != old else "")
+
+
+def _unknown_count(new: object, old: object, text: str) -> str:
+    return text.format(new) + (f"(옛 규칙 {text.format(old)})" if new != old else "")
+
+
 def _print_summary(result: dict[str, Any]) -> None:
     print(
         f"평가 {result['questions']}문항 · "
@@ -593,7 +606,7 @@ def _print_summary(result: dict[str, Any]) -> None:
         f"채점 {result.get('settings', {}).get('judge', 'local')} · "
         f"대체 채점 {result.get('judge_backup', 0)}문항 · "
         f"답변 정확 {_percentage(result['answer_accuracy'])} · "
-        f"모름 정확 {_percentage(result['unknown_accuracy'])} · "
+        f"모름 정확 {_unknown_accuracy(result)} · "
         f"출처 없는 사실 단위 {result['unsourced_units']}건"
     )
     if result.get("unscored"):
@@ -615,7 +628,9 @@ def _print_summary(result: dict[str, Any]) -> None:
             parts.append(f"판정 정확 {group['judged_correct']}/{group['judged_questions']}문항")
         label = " · ".join(parts)
         if group["unknown_questions"]:
-            label += f" · 모름 정확 {group['unknown_correct']}/{group['unknown_questions']}문항"
+            old = group["unknown_correct"]
+            count = _unknown_count(group.get("unknown_correct_v2", old), old, "{}")
+            label += f" · 모름 정확 {count}/{group['unknown_questions']}문항"
         print(f"유형 {kind} · {label}")
     print(
         f"최대 시간 {result['max_seconds']:.2f}초 · "
@@ -671,9 +686,10 @@ def _print_aggregate(combined: dict[str, Any]) -> None:
             label = f"판정 정확 평균 {value['mean']:.2f}/{group['judged_questions']}문항"
         label += f" (최소 {value['min']}, 최대 {value['max']})"
         if group["unknown_questions"]:
-            label += (
-                f" · 모름 정확 평균 {group['unknown_correct']['mean']:.2f}/{group['unknown_questions']}문항"
-            )
+            old = group["unknown_correct"]["mean"]
+            new = group.get("unknown_correct_v2", group["unknown_correct"])["mean"]
+            count = _unknown_count(new, old, "{:.2f}")
+            label += f" · 모름 정확 평균 {count}/{group['unknown_questions']}문항"
         print(f"유형 {kind} · {label}")
 
     print(f"메인 sh 호출 합 {combined['sh_calls']}회 · grep 호출 합 {combined['grep_calls']}회")

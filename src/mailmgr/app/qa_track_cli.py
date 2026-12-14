@@ -30,18 +30,24 @@ def _ids_by_type(group: tracking.Group, cls: str) -> list[str]:
     return [f"{kind} {', '.join(ids)}" for kind, ids in sorted(by_type.items())]
 
 
+def _expected(totals: dict[str, Any]) -> str:
+    """기대 정답. 옛 모름 규칙(unknown만 맞음)으로 세면 다를 때 괄호로 함께 보인다(2026-12-14)."""
+    new, old = totals["expected_correct"], totals["expected_correct_old_unknown"]
+    return f"{new:.2f}" + (f"(옛 모름 규칙 {old:.2f})" if abs(new - old) > 1e-9 else "")
+
+
 def _print_group(name: str, group: tracking.Group, summary: dict[str, Any]) -> None:
     print(
         f"묶음 {_GROUP_LABELS[name]}: 파일 {len(summary['files'])} · 문항 {summary['questions']} · "
-        f"판정된 관측 {summary['observations']} · 기대 정답 {summary['expected_correct']:.2f}"
+        f"판정된 관측 {summary['observations']} · 기대 정답 {_expected(summary)}"
     )
     print(f"  {_classes(summary)}")
     for kind, totals in summary["by_type"].items():
-        expected = f"{totals['expected_correct']:.2f}"
+        expected = _expected(totals)
         print(f"  유형 {kind}: 문항 {totals['questions']} · 기대 정답 {expected} · {_classes(totals)}")
     for label, key in (("답 모양", "by_answer_kind"), ("needs", "by_need")):
         for kind, totals in summary[key].items():
-            expected = f"{totals['expected_correct']:.2f}"
+            expected = _expected(totals)
             print(f"  {label} {kind}: 문항 {totals['questions']} · 기대 정답 {expected}")
     for cls in ("always_wrong", "flaky"):
         for line in _ids_by_type(group, cls):
@@ -59,6 +65,11 @@ def _print_compare(result: dict[str, Any]) -> None:
     print(
         f"비교(새 − 기준): 두 묶음 모두 판정된 문항 {result['compared']} · "
         f"기대 정답 차이 {result['expected_delta']:+.2f}"
+        + (
+            f"(옛 모름 규칙 {old:+.2f})"
+            if abs((old := result["expected_delta_old_unknown"]) - result["expected_delta"]) > 1e-9
+            else ""
+        )
     )
     for kind, sums in result["by_type"].items():
         delta = sums["new"] - sums["base"]

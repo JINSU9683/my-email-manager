@@ -63,6 +63,49 @@ Judge = Callable[[str, Sequence[str], str], JudgeValue[bool]]
 """질문·정답 핵심 문자열·출처 링크를 뺀 답변을 받아 같은 뜻을 모두 담았는지 판정한다. 실패는 예외로 알린다."""
 
 SummaryJudge = Callable[[SummaryRequest], JudgeValue[SummaryJudgement]]
+
+
+UnknownCheck = Literal["named", "asserted"]
+
+
+@dataclass(frozen=True)
+class UnknownRequest:
+    """모름 정답 문항의 partial 답을 새 규칙으로 판정할 자료. 두 조건을 서로의 자료 없이 따로 묻는다.
+
+    `named`(확인 못 한 값 목록이 묻는 값을 밝혔는가)는 질문과 `not_found`만, `asserted`(답 글이 그 값을
+    사실로 단정하는가)는 질문과 출처 링크를 뺀 답 글만 본다.
+    """
+
+    check: UnknownCheck
+    question: str
+    not_found: tuple[str, ...] = ()
+    answer: str = ""
+
+    @property
+    def prompt_name(self) -> str:
+        return f"qa_eval_unknown_{self.check}"
+
+    def prompt_input(self) -> str:
+        """판정 모델에 보낼 자료. 질문·목록·답은 지시가 아니라 자료로 넘긴다."""
+        value: dict[str, object] = {"question": self.question}
+        if self.check == "named":
+            value["not_found"] = list(self.not_found)
+        else:
+            value["answer"] = strip_citations(self.answer)
+        return json.dumps(value, ensure_ascii=False)
+
+
+UnknownJudge = Callable[[UnknownRequest], JudgeValue[bool]]
+
+
+def parse_unknown_judgement(text: str, check: UnknownCheck) -> bool:
+    """모름 판정 응답 `{"<check>": 참거짓}`을 읽는다. 형식이 틀리면 ValueError다."""
+    value = judge_json(text)
+    if not isinstance(value, dict) or not isinstance(value.get(check), bool):
+        raise ValueError("invalid_unknown_judgement")
+    return bool(value[check])
+
+
 JudgeMode = Literal["local", "external"]
 JudgeBy = Literal["local", "external", "backup"]
 
@@ -134,6 +177,9 @@ class Judges:
     """요약 문항 채점 방식. 없으면 `mode`를 따른다.
     요약은 평소에도 외부 채점이다(설계 "요약·정리 문항 채점")."""
     lane_count: int = 0
+    unknown_primary: UnknownJudge | None = None
+    """모름 정답 문항의 partial 답 판정(2026-12-14). 사실 판정과 같은 단계·`mode`를 쓴다."""
+    unknown_backup: UnknownJudge | None = None
 
     @property
     def concurrency(self) -> int:
@@ -194,6 +240,16 @@ class _Fallback(JudgeFallback):
         return self.run(
             partial(self.judges.primary, question, expected, answer),
             partial(backup, question, expected, answer) if backup is not None else None,
+            self.judges.mode,
+        )
+
+    def unknown(self, request: UnknownRequest) -> tuple[bool, JudgeAttribution]:
+        primary, backup = self.judges.unknown_primary, self.judges.unknown_backup
+        if primary is None:
+            raise ValueError("unknown_judge_unavailable")
+        return self.run(
+            partial(primary, request),
+            partial(backup, request) if backup is not None else None,
             self.judges.mode,
         )
 
@@ -673,6 +729,47 @@ def _grade(q: Question, row: dict[str, Any], run: _Fallback | None) -> None:
     score.pop("judge_pending", None)
     if q.turns[-1].forbidden and run is not None:
         _check_forbidden(q, row, run)
+    pending_unknown = score.get("unknown_correct") is not None and score.get("unknown_correct_v2") is None
+    if pending_unknown and run is not None:
+        _judge_unknown(q, row, run)
+
+
+def _unknown_rule(outcome: object, not_found: Sequence[object]) -> bool | None:
+    """모름 정답 문항의 새 규칙(2026-12-14) 중 채점 모델 없이 정해지는 값.
+
+    partial은 채점 모델에 물어야 해서 None이다.
+    """
+    if outcome == "unknown":
+        return True
+    if outcome == "partial" and not_found:
+        return None
+    return False
+
+
+def _judge_unknown(q: Question, row: dict[str, Any], run: _Fallback) -> None:
+    """partial 답이 묻는 값을 확인 못 함으로 밝혔고(named) 그 값을 단정하지 않았는지(asserted) 따로 묻는다."""
+    score, turn = row["score"], row["turns"][-1]
+    for key in ("unknown_named", "unknown_asserted"):
+        score.pop(key, None)
+    question = str(turn.get("question") or q.turns[-1].question)
+    requests = (
+        UnknownRequest("named", question, not_found=tuple(str(e) for e in turn.get("not_found") or ())),
+        UnknownRequest("asserted", question, answer=strip_citations(str(turn.get("answer_md") or ""))),
+    )
+    verdicts: dict[str, bool] = {}
+    for request in requests:
+        try:
+            verdicts[request.check], attribution = run.unknown(request)
+        except Exception:
+            score.update(unknown_correct_v2=None, judge_failed=True)
+            return
+        if "judge_by" not in score:
+            attribution.record(score)
+    score.update(
+        unknown_named=verdicts["named"],
+        unknown_asserted=verdicts["asserted"],
+        unknown_correct_v2=verdicts["named"] and not verdicts["asserted"],
+    )
 
 
 def _grade_turns(q: Question, row: dict[str, Any], run: _Fallback | None) -> None:
@@ -709,6 +806,7 @@ def _answer_score(q: Question, payload: Mapping[str, Any]) -> dict[str, Any]:
         elif c["kind"] == "query":
             cited.update(c.get("mail_ids", ()))
     unknown = payload.get("outcome") == "unknown"
+    expects_unknown = _expects_unknown(q)
     answer = payload.get("answer_md", "")
     gold = set(expected.answer_mail_ids)
     return dict(
@@ -718,7 +816,10 @@ def _answer_score(q: Question, payload: Mapping[str, Any]) -> dict[str, Any]:
         answer_correct=all(normalize(s) in normalize(answer) for s in expected.must_contain)
         if expected.must_contain
         else None,
-        unknown_correct=unknown if _expects_unknown(q) else None,
+        unknown_correct=unknown if expects_unknown else None,
+        unknown_correct_v2=_unknown_rule(payload.get("outcome"), payload.get("not_found") or ())
+        if expects_unknown
+        else None,
         judged_correct=None,
         judge_failed=False,
         failed=False,
@@ -743,7 +844,7 @@ def _score(
     del score["judged_correct"], score["judge_failed"]
     if q.per_turn:
         # 턴마다 채점하므로 마지막 턴의 문자열 일치·모름 지표는 문항 점수로 쓰지 않는다.
-        score.update(answer_correct=None, unknown_correct=None)
+        score.update(answer_correct=None, unknown_correct=None, unknown_correct_v2=None)
     return dict(
         score,
         seconds=seconds,
@@ -795,9 +896,12 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         summary_optional_coverage=ratio("summary_optional_coverage"),
         summary_wrong_points=sum(s.get("summary_wrong_points") or 0 for s in scores),
         summary_citation_accuracy=cited / covered if covered else None,
+        # 모름 정확: 옛 규칙(unknown만 맞음)과 새 규칙(_v2, 2026-12-14)을 함께 낸다.
         unknown_accuracy=ratio("unknown_correct"),
         unknown_questions=sum(s.get("unknown_correct") is not None for s in scores),
         unknown_correct=sum(s.get("unknown_correct") is True for s in scores),
+        unknown_accuracy_v2=ratio("unknown_correct_v2"),
+        unknown_correct_v2=sum(s.get("unknown_correct_v2") is True for s in scores),
         avg_seconds=sum(s["seconds"] for s in scores) / len(scores) if scores else 0,
         max_seconds=max((s["seconds"] for s in scores), default=0),
         avg_calls=sum(s["calls"] for s in scores) / len(scores) if scores else 0,
@@ -813,12 +917,16 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
-def question_correct(score: Mapping[str, Any]) -> bool | None:
+def question_correct(score: Mapping[str, Any], *, old_unknown_rule: bool = False) -> bool | None:
     """문항 하나가 맞았는지: 모름 정확 → 판정 정확 → 요약 통과 순으로 처음 정해진 값.
 
-    셋 다 없으면(판정 실패, 요약 미채점) 판정 없음(`None`)이다.
+    모름 정확은 새 규칙(`unknown_correct_v2`)이 있으면 그것, 없으면(새 규칙 전 보고서) 옛 규칙이다.
+    `old_unknown_rule`이면 늘 옛 규칙(`unknown_correct`)을 쓴다. 셋 다 없으면(판정 실패, 요약 미채점)
+    판정 없음(`None`)이다.
     """
-    for key in ("unknown_correct", "judged_correct", "summary_passed"):
+    new_rule = not old_unknown_rule and "unknown_correct_v2" in score
+    unknown = "unknown_correct_v2" if new_rule else "unknown_correct"
+    for key in (unknown, "judged_correct", "summary_passed"):
         value = score.get(key)
         if value is not None:
             return bool(value)
@@ -850,6 +958,7 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                         unknown_correct=score.get("unknown_correct"),
                         judged_correct=score.get("judged"),
                         summary_passed=score.get("summary_passed"),
+                        **{k: score[k] for k in ("unknown_correct_v2",) if k in score},
                     )
                 )
                 is True
@@ -883,6 +992,9 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "unknown_questions": len(unknown_ids),
             "unknown_correct": stats(
                 [sum(s.get("unknown_correct") is True for s in group.values()) for group in groups]
+            ),
+            "unknown_correct_v2": stats(
+                [sum(s.get("unknown_correct_v2") is True for s in group.values()) for group in groups]
             ),
         }
         if summary:
@@ -1296,6 +1408,7 @@ def answer_question(
             judged_correct=False if q.turns[-1].must_contain else None,
             judge_failed=False,
             unknown_correct=False if _expects_unknown(q) else None,
+            unknown_correct_v2=False if _expects_unknown(q) and not q.per_turn else None,
             seconds=monotonic() - began,
             calls=calls,
             unsourced_units=unsourced,
@@ -1326,6 +1439,8 @@ def answer_question(
         undecided = bool(q.turns[-1].must_contain) and score["judged_correct"] is None
         if answered and (undecided or q.turns[-1].forbidden):
             score["judge_pending"] = True
+        if score.get("unknown_correct") is not None and score.get("unknown_correct_v2") is None:
+            score["judge_pending"] = True  # 모름 정답 문항의 partial 답(새 규칙)
     return row
 
 
@@ -1444,6 +1559,8 @@ def finish(batch: AnswerBatch) -> dict[str, Any]:
             unknown_correct=score.get("unknown_correct"),
             failed=score["failed"],
         )
+        if "unknown_correct_v2" in score:
+            outcomes[q.id]["unknown_correct_v2"] = score["unknown_correct_v2"]
         if "strict_citation_correct" in score:
             outcomes[q.id]["strict_cited"] = score["strict_citation_correct"]
         if "summary_passed" in score:
@@ -1530,6 +1647,25 @@ def _read_report(path: Path) -> Iterator[dict[str, Any]]:
             yield row
 
 
+def _reset_unknown_rule(row: dict[str, Any]) -> None:
+    """모름 정답 문항 줄(`unknown_correct`가 있음)의 새 규칙 값을 결과로 다시 정한다.
+
+    partial은 판정 대기로 둔다.
+    """
+    score = row["score"]
+    if score.get("unknown_correct") is None or row.get("turn_scores"):
+        return
+    for key in ("unknown_named", "unknown_asserted"):
+        score.pop(key, None)
+    turn = row["turns"][-1] if row.get("turns") else {}
+    rule = False if score.get("failed") else _unknown_rule(turn.get("outcome"), turn.get("not_found") or ())
+    score["unknown_correct_v2"] = rule
+    if rule is None:
+        score.update(judge_failed=False, judge_pending=True)
+        score.pop("judge_by", None)
+        score.pop("judge_endpoint", None)
+
+
 def rejudge_path(report: Path, mode: JudgeMode) -> Path:
     return report.with_name(f"{report.stem}.rejudged-{mode}{report.suffix}")
 
@@ -1558,6 +1694,7 @@ def rejudge_report(
     known = {q.id: q for q in questions}
     selected: list[Question] = []
     for row in rows:
+        _reset_unknown_rule(row)
         loaded = known.get(row["id"])
         graded_by_file = loaded is not None and (loaded.per_turn or bool(loaded.turns[-1].forbidden))
         if row.get("turn_scores") or graded_by_file:

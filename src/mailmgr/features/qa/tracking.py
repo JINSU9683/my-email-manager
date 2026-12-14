@@ -21,10 +21,17 @@ class QuestionTally:
     observed: int = 0
     answer_kind: str | None = None
     needs: tuple[str, ...] = ()
+    # 옛 모름 규칙(unknown만 맞음)으로 센 값. 새 규칙(2026-12-14)이 자리 잡을 때까지 함께 보인다.
+    correct_old_unknown: int = 0
+    observed_old_unknown: int = 0
 
     @property
     def rate(self) -> float | None:
         return self.correct / self.observed if self.observed else None
+
+    @property
+    def rate_old_unknown(self) -> float | None:
+        return self.correct_old_unknown / self.observed_old_unknown if self.observed_old_unknown else None
 
 
 @dataclass
@@ -49,8 +56,12 @@ def expand(patterns: Iterable[str]) -> list[Path]:
     return paths
 
 
-def _read(path: Path) -> dict[str, tuple[str, bool | None, str | None, tuple[str, ...]]]:
-    rows: dict[str, tuple[str, bool | None, str | None, tuple[str, ...]]] = {}
+_Row = tuple[str, bool | None, bool | None, str | None, tuple[str, ...]]
+
+
+def _read(path: Path) -> dict[str, _Row]:
+    """번호마다 (유형, 맞음, 옛 모름 규칙의 맞음, 답 모양, needs)."""
+    rows: dict[str, _Row] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -63,7 +74,8 @@ def _read(path: Path) -> dict[str, tuple[str, bool | None, str | None, tuple[str
         needs = tuple(str(n) for n in row.get("needs") or ())
         answer_kind = row.get("answer_kind")
         # 같은 번호는 마지막 줄을 쓴다.
-        rows[qid] = (kind, question_correct(score), answer_kind, needs)
+        old = question_correct(score, old_unknown_rule=True)
+        rows[qid] = (kind, question_correct(score), old, answer_kind, needs)
     return rows
 
 
@@ -71,7 +83,7 @@ def tally(paths: Sequence[Path]) -> Group:
     group = Group()
     for path in paths:
         group.files.append(path.name)
-        for qid, (kind, correct, answer_kind, needs) in _read(path).items():
+        for qid, (kind, correct, old, answer_kind, needs) in _read(path).items():
             entry = group.questions.setdefault(qid, QuestionTally(kind, answer_kind=answer_kind, needs=needs))
             if entry.type != kind:
                 raise ValueError(qid)
@@ -79,6 +91,9 @@ def tally(paths: Sequence[Path]) -> Group:
                 entry.correct += int(correct)
                 entry.observed += 1
                 group.observations += 1
+            if old is not None:
+                entry.correct_old_unknown += int(old)
+                entry.observed_old_unknown += 1
     return group
 
 
@@ -99,6 +114,7 @@ def _totals(entries: Iterable[QuestionTally]) -> dict[str, Any]:
         questions=len(entries),
         observations=sum(e.observed for e in entries),
         expected_correct=sum(e.rate or 0.0 for e in entries),
+        expected_correct_old_unknown=sum(e.rate_old_unknown or 0.0 for e in entries),
         classes=classes,
     )
 
@@ -126,6 +142,7 @@ def compare(base: Group, new: Group) -> dict[str, Any]:
     gained: list[dict[str, Any]] = []
     lost: list[dict[str, Any]] = []
     by_type: dict[str, dict[str, float]] = {}
+    old_delta = 0.0
     compared = 0
     for qid in sorted(base.questions.keys() & new.questions.keys()):
         b, n = base.questions[qid], new.questions[qid]
@@ -135,6 +152,7 @@ def compare(base: Group, new: Group) -> dict[str, Any]:
         sums = by_type.setdefault(b.type, {"base": 0.0, "new": 0.0})
         sums["base"] += b.rate
         sums["new"] += n.rate
+        old_delta += (n.rate_old_unknown or 0.0) - (b.rate_old_unknown or 0.0)
         if n.rate == b.rate:
             continue
         change = dict(
@@ -149,6 +167,7 @@ def compare(base: Group, new: Group) -> dict[str, Any]:
     return dict(
         compared=compared,
         expected_delta=sum(v["new"] - v["base"] for v in by_type.values()),
+        expected_delta_old_unknown=old_delta,
         by_type=dict(sorted(by_type.items())),
         gained=gained,
         lost=lost,
