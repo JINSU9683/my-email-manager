@@ -640,9 +640,13 @@ class BuildWorker:
                         options = _build_options(store.writer, bid)
                         if key not in options.get("wave_mail_ids", {}):
                             size = int(options.get("wave_size", WAVE_SIZES[row["kind"]]))
+                            cutoff = load_cutoff(store.config)
+                            current_skip = skip_rule(store.config)
                             with _snapshot(store) as reader:
-                                picked = pending_pipeline(
-                                    reader, size, load_cutoff(store.config), skip=skip_rule(store.config)
+                                picked = (
+                                    pending_pipeline(reader, size, cutoff, skip=current_skip)
+                                    if current_skip.extensions
+                                    else pending_pipeline(reader, size, cutoff)
                                 )
                         with store.batch() as conn:
                             options = _build_options(conn, bid)
@@ -777,9 +781,18 @@ class BuildWorker:
         cutoff = load_cutoff(store.config)
         with _snapshot(store) as reader:
             current_skip = skip_rule(store.config)
+            has_pending = (
+                pending_pipeline(reader, 1, cutoff, skip=current_skip)
+                if current_skip.extensions
+                else pending_pipeline(reader, 1, cutoff)
+            )
             pending = (
-                pending_pipeline_count(reader, cutoff=cutoff, skip=current_skip)
-                if pending_pipeline(reader, 1, cutoff, skip=current_skip)
+                (
+                    pending_pipeline_count(reader, cutoff=cutoff, skip=current_skip)
+                    if current_skip.extensions
+                    else pending_pipeline_count(reader, cutoff=cutoff)
+                )
+                if has_pending
                 else 0
             )
         with store.batch() as conn:

@@ -915,7 +915,12 @@ class MailsJob(_OutsideCalls):
             state = self.mail_state(ctx.conn, mid)
             if state not in ELIGIBLE:
                 continue
-            value = mail_input(ctx.conn, mid, str(state), skipped=self._skipped_hashes(ctx.conn))
+            skipped = self._skipped_hashes(ctx.conn)
+            value = (
+                mail_input(ctx.conn, mid, str(state), skipped=skipped)
+                if skipped
+                else mail_input(ctx.conn, mid, str(state))
+            )
             if value is None:
                 continue
             old = ctx.conn.execute(

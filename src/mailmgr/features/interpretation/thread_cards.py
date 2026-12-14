@@ -304,7 +304,11 @@ def pending_threads(
         tid = int(row[0])
         if tid in issue_cards:
             continue
-        value = thread_input(conn, tid, state, owners, skipped=skipped)
+        value = (
+            thread_input(conn, tid, state, owners, skipped=skipped)
+            if skipped
+            else thread_input(conn, tid, state, owners)
+        )
         if value is None:
             # 파일 해석 전에도 스레드를 골라야 복원 구성원의 파일까지 먼저 처리할 수 있다.
             if any(

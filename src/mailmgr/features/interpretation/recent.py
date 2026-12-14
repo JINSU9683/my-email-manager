@@ -199,7 +199,11 @@ def _mail_pending(
     *,
     skipped: Collection[str] = (),
 ) -> bool:
-    value = mail_input(conn, mid, current, skipped=skipped) if saved_hash else None
+    value = (
+        (mail_input(conn, mid, current, skipped=skipped) if skipped else mail_input(conn, mid, current))
+        if saved_hash
+        else None
+    )
     summary_pending = any(
         conn.execute(
             "SELECT 1 FROM image_text t LEFT JOIN image_summary s USING(blob_hash)"
@@ -309,9 +313,9 @@ class RecentJob:
         return self._skipped
 
     def _input(self, conn: sqlite3.Connection, mid: int) -> MailInput | None:
-        return mail_input(
-            conn, mid, str(self.mails.mail_state(conn, mid)), skipped=self._skipped_hashes(conn)
-        )
+        state = str(self.mails.mail_state(conn, mid))
+        skipped = self._skipped_hashes(conn)
+        return mail_input(conn, mid, state, skipped=skipped) if skipped else mail_input(conn, mid, state)
 
     def _open(self, key: object) -> bool:
         # 다시 도는 시도도 처음 시도의 시간대 판단을 쓴다. 밖에서 모델을 부르는 동안 시간대가 끝나도
@@ -542,7 +546,11 @@ class RecentJob:
             return files
         skipped = self._skipped_hashes(conn)
         if work.key > 0:
-            value = thread_input(conn, work.key, self.mails.mail_state, owners, skipped=skipped)
+            value = (
+                thread_input(conn, work.key, self.mails.mail_state, owners, skipped=skipped)
+                if skipped
+                else thread_input(conn, work.key, self.mails.mail_state, owners)
+            )
             if value is not None:
                 if is_pending(conn, value):
                     if ("card", work.key) not in tried:
@@ -617,17 +625,15 @@ class RecentJob:
 
         @cache
         def card_input(tid: int) -> ThreadInput | None:
-            return self.outside.remember(
-                ("card_input", tid),
+            skipped = self._skipped_hashes(ctx.conn)
+            compute = (
                 partial(
-                    thread_input,
-                    ctx.conn,
-                    tid,
-                    self.mails.mail_state,
-                    self.owners(ctx.conn),
-                    skipped=self._skipped_hashes(ctx.conn),
-                ),
+                    thread_input, ctx.conn, tid, self.mails.mail_state, self.owners(ctx.conn), skipped=skipped
+                )
+                if skipped
+                else partial(thread_input, ctx.conn, tid, self.mails.mail_state, self.owners(ctx.conn))
             )
+            return self.outside.remember(("card_input", tid), compute)
 
         def result(*, partial: bool = False) -> BatchResult:
             nonlocal processed, after
