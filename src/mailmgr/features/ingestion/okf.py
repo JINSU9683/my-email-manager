@@ -38,6 +38,7 @@ from mailmgr.core.events import (
     unfinished,
     unfinished_ids,
 )
+from mailmgr.core.file_skip import EMPTY_SKIP, SKIP_MARKER, SkipRule
 from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.markdown.documents import clean, expose, extension, label
 from mailmgr.core.store import BlobStore
@@ -188,6 +189,7 @@ class OkfWriter:
         *,
         cache_paths: bool = False,
         thread_card_exists: InterpretationExists = no_interpretation,
+        skip: SkipRule = EMPTY_SKIP,
     ) -> None:
         self.conn = conn
         self.root = root
@@ -195,6 +197,8 @@ class OkfWriter:
         self.blob_text = blob_text
         self.interpretation_exists = interpretation_exists
         self.thread_card_exists = thread_card_exists
+        self.skip = skip
+        self._skipped: frozenset[str] | None = None
         self.blobs = BlobStore(root.parent / "blobs")
         self._mail_paths: dict[int, set[Path]] | None = None
         self._quoting: dict[int, set[int]] | None = None
@@ -301,8 +305,12 @@ class OkfWriter:
             desc += f", 첨부 {len(listed)}"
         title = m["subject"] or "(제목 없음)"
 
+        skipped = self._skipped_hashes()
         attachment_texts = []
         for n, a in enumerate(listed, 1):
+            if a["blob_hash"] and a["blob_hash"] in skipped:
+                attachment_texts.append(f"m-{mail_id:06d}.a{n}.md")
+                continue
             extracted = self.blob_text(self.conn, a["blob_hash"]) if a["blob_hash"] else None
             if extracted and extracted.status == "done" and extracted.text_md:
                 attachment_texts.append(f"m-{mail_id:06d}.a{n}.md")
@@ -379,6 +387,11 @@ class OkfWriter:
                 out += self._attachment(mail_id, n, a, rel, title, written)
         return "\n".join(out)
 
+    def _skipped_hashes(self) -> frozenset[str]:
+        if self._skipped is None:
+            self._skipped = self.skip.skipped_hashes(self.conn)
+        return self._skipped
+
     def _attachment(
         self, mail_id: int, n: int, a: sqlite3.Row, rel: str, mail_title: str, written: set[Path]
     ) -> list[str]:
@@ -390,6 +403,31 @@ class OkfWriter:
         )
         link = f"../../{original}" if original else None
         head = f"- [{name}]({link}) ({_size(a['size'])})" if link else f"- {name} ({_size(a['size'])})"
+        if a["blob_hash"] and a["blob_hash"] in self._skipped_hashes():
+            a_rel = rel[:-3] + f".a{n}.md"
+            head += f" — [추출 텍스트]({Path(a_rel).name})"
+            out = [
+                "---",
+                "type: AttachmentText",
+                "layer: normalized",
+                f"title: {_q(name)}",
+                f"description: {_q(f'메일 「{mail_title}」의 첨부 텍스트, {SKIP_MARKER}')}",
+                f"mail: {_q(f'm-{mail_id:06d}.md')}",
+                f"file: {_q(link)}",
+                'extractor: "skipped"',
+                "format_version: 2",
+                "---",
+                "",
+                f"# {name}",
+                "",
+                f"[메일로 돌아가기](m-{mail_id:06d}.md)" + (f" · [원본 파일]({link})" if link else ""),
+                "",
+                SKIP_MARKER,
+                "",
+            ]
+            self._write_document(self.root / a_rel, "\n".join(out))
+            written.add(self.root / a_rel)
+            return [head]
         c = self.blob_text(self.conn, a["blob_hash"]) if a["blob_hash"] else None
         if c and c.status == "done" and c.text_md:
             a_rel = rel[:-3] + f".a{n}.md"
@@ -856,6 +894,7 @@ class OkfRenderJob:
         batch_size: int = 200,
         interpretation_exists: InterpretationExists = no_interpretation,
         thread_card_exists: InterpretationExists = no_interpretation,
+        skip: SkipRule = EMPTY_SKIP,
     ) -> None:
         self.root = okf_root
         self.triage_state = triage_state
@@ -863,6 +902,7 @@ class OkfRenderJob:
         self.batch_size = batch_size
         self.interpretation_exists = interpretation_exists
         self.thread_card_exists = thread_card_exists
+        self.skip = skip
         self._writer: OkfWriter | None = None
         self._start_event = 0
         self._version: str | None = None
@@ -910,6 +950,7 @@ class OkfRenderJob:
                 self.interpretation_exists,
                 cache_paths=True,
                 thread_card_exists=self.thread_card_exists,
+                skip=self.skip,
             )
         writer = self._writer
         writer.conn = ctx.conn  # 읽기 연결은 묶음마다 새로 연다

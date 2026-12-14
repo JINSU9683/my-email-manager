@@ -138,7 +138,7 @@ def viewer_services(
                 raise KeyError(cid)
             attachment_id = ref[0] if ref else None
         return {
-            "text": chunk_text(conn, cid),
+            "text": chunk_text(conn, cid, skip=skip_rule(store.config)),
             "part": row["part"],
             "attachment_id": attachment_id,
             "blob_hash": row["owner_key"] if row["owner_kind"] != "mail" else None,
@@ -296,6 +296,9 @@ def handlers(
         store.writer.execute(
             "DELETE FROM job_mail_done WHERE stage IN ('attachments.extract', 'attachments.office')"
         )
+    if previous_skip != skip_snapshot.extensions:
+        # 거르기 설정이 바뀌면 색인과 OKF 문서가 새 설정을 반영하게 대기를 연다.
+        store.writer.execute("DELETE FROM job_mail_done WHERE stage IN ('search.index', 'ingestion.okf')")
     store.writer.execute(
         "INSERT INTO setting VALUES('attachments.skip_last',?)"
         " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -418,8 +421,9 @@ def handlers(
             interpretation_exists=interpretation_exists,
             thread_card_exists=thread_card_exists,
             batch_size=1,
+            skip=skip_snapshot,
         ),
-        INDEX: IndexJob(embedding, current_state, pin_embedding, lease, batch_size=1),
+        INDEX: IndexJob(embedding, current_state, pin_embedding, lease, batch_size=1, skip=skip_snapshot),
     }
 
 

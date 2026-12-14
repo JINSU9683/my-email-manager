@@ -26,6 +26,7 @@ from mailmgr.app.model_host import (
 )
 from mailmgr.core.config import config_store
 from mailmgr.core.config.start_date import load_cutoff
+from mailmgr.core.file_skip import skip_rule
 from mailmgr.core.jobs import GpuLease, JobInterrupted
 from mailmgr.core.llm import (
     LlmGateway,
@@ -320,6 +321,7 @@ class SearchRuntime:
             lease=self.lease,
             tuning=replace(TUNING, rewrite_timeout=self.rewrite_limit()),
             cutoff=partial(load_cutoff, self.config),
+            skip=partial(skip_rule, self.config),
             today=today,
         )
 

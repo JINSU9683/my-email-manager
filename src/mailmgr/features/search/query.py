@@ -18,6 +18,7 @@ import sqlite_vec  # type: ignore[import-untyped]
 
 from mailmgr.core.embedding import Embedding, EmbeddingNotReady
 from mailmgr.core.embedding.readiness import query_readiness_budget
+from mailmgr.core.file_skip import EMPTY_SKIP, SkipRule
 from mailmgr.core.jobs import GpuLease
 from mailmgr.core.llm import RateLimited
 from mailmgr.core.store.quote_links import (
@@ -191,10 +192,12 @@ class SearchService:
         today: Callable[[], date] = date.today,
         rewrite_clock: Callable[[], float] = perf_counter,
         cutoff: Callable[[], str | None] = lambda: None,
+        skip: Callable[[], SkipRule] = lambda: EMPTY_SKIP,
     ) -> None:
         self.embedding, self.rewrite_call, self.reranker = embedding, rewrite_call, reranker
         # 가져오기 시작일 경계(UTC). 검색마다 읽어 그보다 이른 메일을 늘 뺀다(검색 설계 "② 필터").
         self.cutoff = cutoff
+        self.skip = skip
         self.lease = lease or GpuLease({"reranker": reranker.unload if reranker else lambda: None})
         self.tokenizer, self.tuning, self.today = tokenizer or default_tokenizer(), tuning, today
         self._rewrite_clock = rewrite_clock
@@ -496,6 +499,7 @@ class _Request:
     ) -> None:
         self.s, self.conn, self.filters, self.attachments = service, conn, filters, attachments
         self.cutoff = service.cutoff()
+        self.skipped = service.skip().skipped_hashes(conn)
         self.addresses = {a for p in people for a in p["addresses"]}
         self.mail_ids = mail_ids
         self.prefilter = (
@@ -619,7 +623,11 @@ class _Request:
     def chunk(self, chunk_id: int) -> str:
         if chunk_id not in self.chunk_texts:
             self.chunk_texts[chunk_id] = chunk_text(
-                self.conn, chunk_id, count_tokens=self.s.embedding.count_tokens, cache=self.source_cache
+                self.conn,
+                chunk_id,
+                count_tokens=self.s.embedding.count_tokens,
+                cache=self.source_cache,
+                skipped=self.skipped,
             )
         return self.chunk_texts[chunk_id]
 

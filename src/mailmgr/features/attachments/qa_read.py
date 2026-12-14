@@ -2,6 +2,8 @@
 
 import sqlite3
 
+from mailmgr.core.file_skip import SKIP_MARKER, SkipRule
+
 
 def doc_versions(conn: sqlite3.Connection, digest: str) -> list[sqlite3.Row]:
     """해시가 속한 계보의 모든 판. 계보 밖의 파일은 빈 목록이다."""
@@ -20,7 +22,9 @@ def image_info(conn: sqlite3.Connection, digest: str) -> tuple[bool, bool]:
     return row is not None, bool(row[0]) if row else False
 
 
-def extracted_text(conn: sqlite3.Connection, digest: str) -> str:
+def extracted_text(conn: sqlite3.Connection, digest: str, skip: SkipRule | None = None) -> str:
+    if skip is not None and skip.hash_skipped(conn, digest):
+        return SKIP_MARKER
     row = conn.execute(
         "SELECT text_md FROM attachment_text WHERE blob_hash=? AND status='done'", (digest,)
     ).fetchone()

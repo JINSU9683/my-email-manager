@@ -20,6 +20,7 @@ from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.config.profile import load_profile
 from mailmgr.core.config.start_date import cutoff_literal, load_cutoff
 from mailmgr.core.contacts import SignatureFields, contact_fields, field_changes, is_department
+from mailmgr.core.file_skip import SKIP_MARKER, SkipRule, skip_rule
 from mailmgr.core.markdown.documents import label
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
@@ -762,15 +763,22 @@ class QaReader:
                 )
         return tuple(result)
 
+    def _skip(self) -> SkipRule:
+        return skip_rule(self.config)
+
     def _files(self, mid: int) -> tuple[FileRef, ...]:
         result = []
+        rule = self._skip()
         for digest, aid, name, image in files(self.conn, mid):
             registered_image, decorative = image_info(self.conn, digest)
             if decorative:
                 continue
             image = image or registered_image
+            if rule.hash_skipped(self.conn, digest):
+                result.append(FileRef(digest, aid, name, "attachment", True, None))
+                continue
             description, interpreted = file_interpretation(self.conn, digest, image=image)
-            text = interpreted if image else extracted_text(self.conn, digest) or interpreted
+            text = interpreted if image else extracted_text(self.conn, digest, rule) or interpreted
             result.append(
                 FileRef(
                     digest,
@@ -806,11 +814,14 @@ class QaReader:
         ref = next((f for f in self._files(mail_id) if f.blob_hash == blob_hash), None)
         if ref is None:
             return None
+        rule = self._skip()
+        if rule.hash_skipped(self.conn, blob_hash):
+            return SKIP_MARKER
         image = ref.kind == "image"
         description, interpreted = file_interpretation(self.conn, blob_hash, image=image)
         if image:
             return "\n".join(part for part in (description, interpreted) if part)
-        return extracted_text(self.conn, blob_hash) or interpreted or description
+        return extracted_text(self.conn, blob_hash, rule) or interpreted or description
 
     def content_images(self, mail_id: int) -> list[FileRef]:
         if not self.rows([mail_id]):
@@ -1060,9 +1071,13 @@ class QaReader:
             return None
         try:
             if MAIL_DOCUMENT.fullmatch(file.name):
-                mid = self._okf_owner(file.relative_to(self._okf_root).as_posix(), self._okf_header(file))
+                rel = file.relative_to(self._okf_root).as_posix()
+                mid = self._okf_owner(rel, self._okf_header(file))
                 if mid is None or not self._select("m.id=?", (mid,)):
                     return None
+                source = self.okf_source(rel)
+                if source and source[1] and self._skip().hash_skipped(self.conn, source[1]):
+                    return SKIP_MARKER
             if match := THREAD_DOCUMENT.fullmatch(file.name):
                 tid = int(match[1])
                 if not 1 <= tid < 2**63 or not self._select("m.thread_id=?", (tid,), " LIMIT 1"):

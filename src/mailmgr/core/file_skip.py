@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from mailmgr.core.config import ConfigStore
 
 SKIP_SETTING = "attachments.skip_extensions"
+SKIP_MARKER = "색인에서 뺀 형식"
 EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
 
 

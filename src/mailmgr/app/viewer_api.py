@@ -12,13 +12,14 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from mailmgr.app.cards import set_card_favorite
 from mailmgr.app.mailbox import mailbox_settings, save_mailbox_settings
 from mailmgr.app.viewer_settings import save_viewer_settings, viewer_settings
 from mailmgr.core.config.start_date import in_range, load_cutoff
+from mailmgr.core.file_skip import SKIP_MARKER, skip_rule
 from mailmgr.core.ports import MailFile, MailView
 from mailmgr.core.store import Store
 from mailmgr.features.viewer.cards import CardCursor, CardFilter, CardQueryPort, CardSort, CardState
@@ -391,14 +392,37 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
             return PlainTextResponse(path.read_text(encoding="utf-8"), headers=HEADERS)
 
     @router.get("/{mid}/attachments/{aid}/text")
-    def attachment_text(mid: int, aid: int) -> PlainTextResponse:
+    def attachment_text(mid: int, aid: int) -> Response:
         with session() as (viewer, _):
             value = mail(viewer, mid)
             listed = [a for a in value.attachments if not a.inline]
             ordinal = next((n for n, a in enumerate(listed, 1) if a.id == aid), None)
+            att = next((a for a in listed if a.id == aid), None)
             path = viewer.document(value, ordinal) if ordinal is not None else None
-            if path is None:
-                raise HTTPException(404, "첨부 텍스트 문서가 없습니다")
-            return PlainTextResponse(path.read_text(encoding="utf-8"), headers=HEADERS)
+            if att is not None and att.blob_hash:
+                store = get_store()
+                rule = skip_rule(store.config)
+                with closing(store.reader()) as conn:
+                    is_skipped = rule.hash_skipped(conn, att.blob_hash) or rule.name_skipped(att.filename)
+                    if is_skipped:
+                        row = conn.execute(
+                            "SELECT text_md FROM attachment_text WHERE blob_hash=? AND status='done'",
+                            (att.blob_hash,),
+                        ).fetchone()
+                        if row and row[0]:
+                            return PlainTextResponse(str(row[0]), headers=HEADERS)
+                        return JSONResponse({"skipped": True, "message": SKIP_MARKER}, headers=HEADERS)
+            if path is not None:
+                return PlainTextResponse(path.read_text(encoding="utf-8"), headers=HEADERS)
+            if att is not None and att.blob_hash:
+                store = get_store()
+                with closing(store.reader()) as conn:
+                    row = conn.execute(
+                        "SELECT text_md FROM attachment_text WHERE blob_hash=? AND status='done'",
+                        (att.blob_hash,),
+                    ).fetchone()
+                    if row and row[0]:
+                        return PlainTextResponse(str(row[0]), headers=HEADERS)
+            raise HTTPException(404, "첨부 텍스트 문서가 없습니다")
 
     return router

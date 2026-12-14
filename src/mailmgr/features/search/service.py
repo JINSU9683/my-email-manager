@@ -23,6 +23,7 @@ from mailmgr.core.events import (
     mark_done,
     unfinished,
 )
+from mailmgr.core.file_skip import EMPTY_SKIP, SkipRule
 from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease, NeedsPreparation, call_with_stop
 from mailmgr.core.jobs.gpu import GpuInterrupted
 from mailmgr.core.markdown.text import plain_text
@@ -248,6 +249,8 @@ def _file_raw_input(
     key: str,
     name: str,
     names: FileNames | None = None,
+    *,
+    skipped: Collection[str] = (),
 ) -> tuple[str, str, str, str, str, str]:
     first_name = names.get(key) if names is not None else None
     if names is None:
@@ -264,6 +267,10 @@ def _file_raw_input(
         ).fetchone()
         if first_image:
             name = next((n for _, h, n in _files(conn, first_image[0]) if h == key), name)
+    if key in skipped:
+        if kind == "image":
+            return "image", key, name, "", "", "image_text"
+        return "attachment", key, name, "", "", "attachment_text"
     raw = conn.execute("SELECT * FROM attachment_text WHERE blob_hash=?", (key,)).fetchone()
     att = conn.execute(
         "SELECT * FROM attachment_interpretation WHERE blob_hash=? AND status='done'", (key,)
@@ -338,8 +345,12 @@ def _file_input(
     name: str,
     count: TokenCounter,
     names: FileNames | None = None,
+    *,
+    skipped: Collection[str] = (),
 ) -> FileInput:
-    kind, key, name, description, content, part = _file_raw_input(conn, kind, key, name, names)
+    kind, key, name, description, content, part = _file_raw_input(
+        conn, kind, key, name, names, skipped=skipped
+    )
     tokenizer = default_tokenizer()
     tokens = tokenizer.file_keyword_tokens(source_text("attachment_text", content), description, count)
     keywords = " ".join(dict.fromkeys(form for form, _ in tokens))
@@ -417,6 +428,8 @@ def _mail_raw_hash(
     mid: int,
     names: FileNames,
     quotes: tuple[QuoteBlock, ...] | None = None,
+    *,
+    skipped: Collection[str] = (),
 ) -> tuple[str, list[tuple[str, str, str, str, str, str]]] | None:
     row = conn.execute(
         "SELECT m.subject, m.is_restored, b.new_body_md, b.signature_md, t.title, mi.summary"
@@ -427,7 +440,10 @@ def _mail_raw_hash(
     ).fetchone()
     if row is None:
         return None
-    file_inputs = [_file_raw_input(conn, kind, key, name, names) for kind, key, name in _files(conn, mid)]
+    file_inputs = [
+        _file_raw_input(conn, kind, key, name, names, skipped=skipped)
+        for kind, key, name in _files(conn, mid)
+    ]
     if quotes is None:
         quotes = tuple(quote_blocks(conn, mid).get(mid, ()))
     relations = [
@@ -453,6 +469,8 @@ def _mail_source(
     cache: FileCache,
     names: FileNames | None = None,
     quotes: tuple[QuoteBlock, ...] | None = None,
+    *,
+    skipped: Collection[str] = (),
 ) -> tuple[Source | None, list[FileInput]]:
     row = conn.execute(
         "SELECT m.subject, m.is_restored, b.new_body_md, b.signature_md, t.title, mi.summary"
@@ -471,7 +489,7 @@ def _mail_source(
     files: list[FileInput] = []
     for kind, key, name in refs:
         if (kind, key) not in cache:
-            cache[(kind, key)] = _file_input(conn, kind, key, name, count, names)
+            cache[(kind, key)] = _file_input(conn, kind, key, name, count, names, skipped=skipped)
         value = cache[(kind, key)]
         files.append(value)
         if row["is_restored"]:
@@ -569,6 +587,8 @@ def chunk_text(
     *,
     count_tokens: TokenCounter | None = None,
     cache: ChunkTextCache | None = None,
+    skip: SkipRule | None = None,
+    skipped: Collection[str] | None = None,
 ) -> str:
     """현재 원천으로 머리말 포함 벡터 텍스트를 조립한다. 낡은 위치는 StaleChunk다.
 
@@ -585,6 +605,9 @@ def chunk_text(
     count = count_tokens if count_tokens is not None else model_counter(row["embed_model"])
     kind, key = row["owner_kind"], row["owner_key"]
     seq = int(row["seq"])
+    skip_set: Collection[str] = (
+        skipped if skipped is not None else (skip.skipped_hashes(conn) if skip is not None else ())
+    )
     cache_key = (kind, key, row["input_hash"])
     if cache is not None:
         revision = (conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0])
@@ -596,8 +619,12 @@ def chunk_text(
             return cache.sources[cache_key].chunks[seq].text
     source: Source | None = None
     if kind == "mail":
-        source, _ = _mail_source(conn, int(key), "", count, cache.files if cache is not None else {})
+        source, _ = _mail_source(
+            conn, int(key), "", count, cache.files if cache is not None else {}, skipped=skip_set
+        )
     else:
+        if key in skip_set:
+            raise StaleChunk("색인에서 뺀 형식입니다. 다시 색인이 필요합니다")
         # 본문 이미지의 대체 파일 이름도 색인 때와 같은 첫 메일·본문 순서로 고른다.
         refs = conn.execute(
             "SELECT mail_id FROM content_attachment WHERE blob_hash=? UNION"
@@ -607,7 +634,7 @@ def chunk_text(
         for ref in refs:
             match = next(((k, name) for k, h, name in _files(conn, ref[0]) if h == key), None)
             if match:
-                value = _file_input(conn, match[0], key, match[1], count)
+                value = _file_input(conn, match[0], key, match[1], count, skipped=skip_set)
                 if value.kind == kind:
                     source = _file_source(value, "", count)
                     break
@@ -630,6 +657,8 @@ class IndexJob:
         tokenize: Callable[[str], str] | None = None,
         batch_size: int = 50,
         embed_slice: int = BATCH_SIZE,
+        *,
+        skip: SkipRule = EMPTY_SKIP,
     ) -> None:
         if batch_size < 1 or embed_slice < 1:
             raise ValueError("묶음 크기는 양수여야 한다")
@@ -637,6 +666,8 @@ class IndexJob:
         self.embed_slice = embed_slice
         self.embedding, self.mail_state, self.pin_model = embedding, mail_state, pin_model
         self.lease, self.tokenize, self.batch_size = lease, tokenize or default_tokenizer(), batch_size
+        self.skip = skip
+        self._skipped: frozenset[str] | None = None
         # 실행 중 원천은 고정된다. 완료·실패·일시정지 뒤에는 목록을 버린다.
         self._plan: list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]] | None = None
         self._prepared_vectors: list[list[float]] | None = None
@@ -656,7 +687,13 @@ class IndexJob:
         self._prepared_threads = None
         self._prepared_keywords = None
         self._keyword_files = {}
+        self._skipped = None
         self.lease.release("embedding")
+
+    def _skipped_hashes(self, conn: sqlite3.Connection) -> frozenset[str]:
+        if self._skipped is None:
+            self._skipped = self.skip.skipped_hashes(conn)
+        return self._skipped
 
     def sources(
         self,
@@ -693,6 +730,7 @@ class IndexJob:
             if state not in ELIGIBLE:
                 continue
             selected.append((mid, str(state)))
+        skipped = self._skipped_hashes(conn)
         for index, (mid, state) in enumerate(selected):
             if index % 64 == 0:
                 self._prime_source_inputs(
@@ -706,6 +744,7 @@ class IndexJob:
                 cache,
                 names,
                 tuple(quotes_by_mail.get(mid, ())),
+                skipped=skipped,
             )
             if source is not None:
                 result[("mail", str(mid))] = source
@@ -1104,11 +1143,12 @@ class IndexJob:
             for r in conn.execute("SELECT * FROM index_source WHERE " + " OR ".join(groups), args)  # noqa: S608
         }
         changes: list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]] = []
+        skipped = self._skipped_hashes(conn)
         for owner in owners | set(sources):
             old, source = previous.get(owner), sources.get(owner)
             if old is not None and old["embed_model"] != self.embedding.model_name:
                 raise ModelMismatch("기존 색인의 임베딩 모델이 다르다. 색인을 처음부터 다시 만들어야 한다")
-            if source is None and owner[0] != "mail":
+            if source is None and owner[0] != "mail" and owner[1] not in skipped:
                 users = conn.execute(
                     "SELECT mail_id FROM content_attachment WHERE blob_hash=? AND is_inline=0 UNION"
                     " SELECT mail_id FROM content_body_image WHERE blob_hash=?",
@@ -1147,6 +1187,7 @@ class IndexJob:
         if not candidates:
             return set()
         names = _file_names(conn)
+        skipped = self._skipped_hashes(conn)
         changed = set()
         for mid in candidates:
             state = self.mail_state(conn, mid)
@@ -1154,7 +1195,7 @@ class IndexJob:
                 if mid in existing:
                     changed.add(mid)
                 continue
-            raw = _mail_raw_hash(conn, mid, names, tuple(quotes_by_mail.get(mid, ())))
+            raw = _mail_raw_hash(conn, mid, names, tuple(quotes_by_mail.get(mid, ())), skipped=skipped)
             if raw is None or existing.get(mid) != raw[0]:
                 changed.add(mid)
         return changed
@@ -1228,6 +1269,7 @@ class IndexJob:
 
     def _raw_snapshot(self, conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[str, str]] | None:
         names = _file_names(conn)
+        skipped = self._skipped_hashes(conn)
         quotes_by_mail = quote_blocks(conn)
         result: dict[tuple[str, str], tuple[str, str]] = {}
         file_states: dict[tuple[str, str], tuple[str, str]] = {}
@@ -1237,7 +1279,7 @@ class IndexJob:
             if state not in ELIGIBLE:
                 continue
             key = str(mid)
-            raw_input = _mail_raw_hash(conn, mid, names, tuple(quotes_by_mail.get(mid, ())))
+            raw_input = _mail_raw_hash(conn, mid, names, tuple(quotes_by_mail.get(mid, ())), skipped=skipped)
             if raw_input is None:
                 return None
             result[("mail", key)] = (raw_input[0], str(state))
@@ -1339,6 +1381,7 @@ class IndexJob:
 
     def _source_keywords(self, conn: sqlite3.Connection, mids: list[int]) -> dict[int, KeywordRow]:
         names = _file_names(conn)
+        skipped = self._skipped_hashes(conn)
         quotes_by_mail = quote_blocks(conn)
         self._prime_source_inputs(conn, mids, quotes_by_mail)
         rows: dict[int, KeywordRow] = {}
@@ -1351,6 +1394,7 @@ class IndexJob:
                 self._keyword_files,
                 names,
                 tuple(quotes_by_mail.get(mid, ())),
+                skipped=skipped,
             )
             if source is not None and source.keywords is not None:
                 rows[mid] = self._keyword_row(source.keywords, source.grams, source.file_grams)
