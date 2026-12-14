@@ -170,6 +170,12 @@ class Ingestion(ConfigModel):
     signature_anchors: list[str] = Field(default_factory=list)
 
 
+class People(ConfigModel):
+    # 상세 인물 카드 대상 기준(나에게 직접 보낸 메일 수)과 호출당 입력 글자 상한(설계: person-card-design.md).
+    detail_min_direct: int = Field(default=5, ge=1, le=100, strict=True)
+    input_chars: int = Field(default=12000, ge=500, le=100000, strict=True)
+
+
 class SettingsDocument(ConfigModel):
     version: Literal[1] = 1
     viewer: Viewer = Field(default_factory=Viewer)
@@ -181,3 +187,4 @@ class SettingsDocument(ConfigModel):
     qa: QaDocument = Field(default_factory=QaDocument)
     capture: Capture = Field(default_factory=Capture)
     ingestion: Ingestion = Field(default_factory=Ingestion)
+    people: People = Field(default_factory=People)

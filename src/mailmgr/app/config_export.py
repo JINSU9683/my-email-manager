@@ -24,6 +24,8 @@ SETTING_KEYS = (
     "attachments.office_enabled",
     "attachments.skip_extensions",
     "interpretation.window",
+    "people.detail_min_direct",
+    "people.input_chars",
 )
 
 

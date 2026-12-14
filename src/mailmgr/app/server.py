@@ -33,6 +33,7 @@ from mailmgr.app.llm_api import make_router as llm_router
 from mailmgr.app.loop_watch import watch_loop
 from mailmgr.app.mailbox import mailbox_services
 from mailmgr.app.observability import ActivityMiddleware, RecentErrors, log_server
+from mailmgr.app.people_api import make_router as people_router
 from mailmgr.app.profile_api import make_router as profile_router
 from mailmgr.app.qa import build_judge, build_runner
 from mailmgr.app.qa_api import make_router as qa_router
@@ -282,6 +283,7 @@ def create_app(
         )
     )
     app.include_router(llm_router(lambda: holder["store"]))
+    app.include_router(people_router(lambda: holder["store"], search_runtime))
     app.include_router(profile_router(lambda: holder["store"]))
     app.include_router(qa_router(lambda: holder["store"], lambda: app.state.qa_runner))
     app.include_router(
