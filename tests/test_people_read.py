@@ -322,3 +322,150 @@ def test_automatic_sender_not_detail(store: Store) -> None:
     noreply = reader.card("no-reply-bot@x.example")
     assert noreply is not None
     assert noreply.summary.detail is False
+
+
+def test_card_includes_summary_and_roles_when_detail(store: Store) -> None:
+    me = frozenset({"me@x.example"})
+    with store.batch() as conn:
+        for i in range(1, 6):
+            _seed_mail(
+                conn,
+                i,
+                sender=("김도윤", "kim@x.example"),
+                to=(("나", "me@x.example"),),
+                date=f"2026-08-0{i}T09:00:00Z",
+                thread_id=i,
+                thread_title=f"스레드 {i}",
+            )
+        conn.execute(
+            "INSERT INTO person_card"
+            "(address,status,summary_md,covered_mail_id,input_hash,format,hidden,created_at,updated_at)"
+            " VALUES ('kim@x.example','done','- 시험 실행 담당\n- 최근: 조건 확인',5,'h',1,0,"
+            "'2026-08-10T00:00:00Z','2026-08-10T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO person_card_role(address,thread_id,role,updated_mail_id)"
+            " VALUES ('kim@x.example',5,'최종 조건 확인 요청',5)"
+        )
+
+    reader = PeopleReader(store.writer, me, min_direct=5)
+    card = reader.card("kim@x.example")
+    assert card is not None
+    assert card.summary.detail is True
+    assert card.work_summary == ["시험 실행 담당", "최근: 조건 확인"]
+    by_tid = {t.thread_id: t.role for t in card.threads}
+    assert by_tid[5] == "최종 조건 확인 요청"
+    assert by_tid[1] is None
+
+    # 메일이 제외되어 스레드 5가 사라지면 역할 줄도 함께 숨는다.
+    with store.batch() as conn:
+        conn.execute(
+            "INSERT INTO triage_override(mail_id,state,created_at)"
+            " VALUES (5,'excluded','2026-08-11T00:00:00Z')"
+        )
+    # 4통으로 기준 아래가 되므로 상세 카드 자체가 숨는다.
+    card_after = reader.card("kim@x.example")
+    assert card_after is not None
+    assert card_after.summary.detail is False
+    assert card_after.work_summary is None
+    assert all(t.role is None for t in card_after.threads)
+
+
+def test_hidden_card_not_shown_but_kept(tmp_path: Path) -> None:
+    import json
+    from datetime import datetime
+    from typing import Any
+
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    from mailmgr.app.assembly import open_store
+    from mailmgr.core.jobs import JobRunner, JobState
+    from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
+    from mailmgr.features.interpretation.domain.window import InterpretationWindow
+    from mailmgr.features.interpretation.person_cards import PERSON_CARDS, PersonCardsJob
+
+    s = open_store(tmp_path / "data", tmp_path / "cfg")
+    try:
+        me = frozenset({"me@x.example"})
+        with s.batch() as conn:
+            for i in range(1, 6):
+                _seed_mail(
+                    conn,
+                    i,
+                    sender=("김도윤", "kim@x.example"),
+                    to=(("나", "me@x.example"),),
+                    date=f"2026-08-0{i}T09:00:00Z",
+                    thread_id=i,
+                )
+                conn.execute(
+                    "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+                    " VALUES (?,'done','요약','llm','h')",
+                    (i,),
+                )
+
+        calls = [0]
+
+        def factory(ep: Any, st: Any, key: Any) -> GenericFakeChatModel:
+            class M(GenericFakeChatModel):
+                def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                    calls[0] += 1
+                    return AIMessage(
+                        json.dumps(
+                            {"summary": ["업무 요약 유지"], "roles": {"5": "역할 5"}}, ensure_ascii=False
+                        )
+                    )
+
+            return M(messages=iter([]))
+
+        gw = LlmGateway(MemoryCredentialStore(), factory, config=s.config)
+        threshold = [5]
+
+        def run_job() -> None:
+            job = PersonCardsJob(
+                gw,
+                owners=lambda: me,
+                min_direct=lambda: threshold[0],
+                window=InterpretationWindow(),
+                clock=lambda: datetime(2026, 11, 9, 3, 0),
+            )
+            runner = JobRunner(s, {PERSON_CARDS: job})
+            assert runner.run(runner.submit(PERSON_CARDS)) == JobState.DONE
+
+        run_job()
+        assert calls[0] == 1
+        c1 = PeopleReader(s.writer, me, min_direct=5).card("kim@x.example")
+        assert c1 is not None and c1.work_summary == ["업무 요약 유지"]
+
+        # 기준을 10으로 올리면 행은 지우지 않고 hidden=1로 숨긴다.
+        threshold[0] = 10
+        run_job()
+        row = s.writer.execute(
+            "SELECT hidden, summary_md FROM person_card WHERE address='kim@x.example'"
+        ).fetchone()
+        assert row is not None and int(row["hidden"]) == 1 and "업무 요약 유지" in str(row["summary_md"])
+        c_hidden = PeopleReader(s.writer, me, min_direct=10).card("kim@x.example")
+        assert c_hidden is not None and c_hidden.summary.detail is False and c_hidden.work_summary is None
+
+        # 기준을 다시 5로 내리면 추가 LLM 호출 없이 같은 행을 이어 쓴다.
+        threshold[0] = 5
+        run_job()
+        assert calls[0] == 1
+        c_back = PeopleReader(s.writer, me, min_direct=5).card("kim@x.example")
+        assert c_back is not None and c_back.summary.detail is True
+        assert c_back.work_summary == ["업무 요약 유지"]
+    finally:
+        s.close()
+
+
+def test_llm_stage_listed(tmp_path: Path) -> None:
+    from mailmgr.app.build.api import STAGE_LABELS
+    from mailmgr.core.config import config_store
+    from mailmgr.core.llm.config import list_stages
+
+    cfg = config_store(tmp_path / "cfg")
+    stages = {st.stage: st for st in list_stages(cfg)}
+    assert "person_card" in stages
+    assert stages["person_card"].endpoint == stages["thread_card"].endpoint
+    assert stages["person_card"].model == stages["thread_card"].model
+    assert STAGE_LABELS["person_card"] == "인물 카드"

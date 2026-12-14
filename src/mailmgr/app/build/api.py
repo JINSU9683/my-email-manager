@@ -185,6 +185,7 @@ STAGE_LABELS = {
     "thread_card_issues": "스레드 카드(이슈)",
     "thread_card_detail": "스레드 카드 상세",
     "signature_fields": "서명 정리",
+    "person_card": "인물 카드",
     "query_rewrite": "질의 변환",
     "eval_question": "평가 질문",
     "qa_eval_judge": "답변 판정",

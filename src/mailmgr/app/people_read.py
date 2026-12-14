@@ -24,6 +24,7 @@ from mailmgr.features.interpretation.domain.person_history import (
     join_team,
     year_month,
 )
+from mailmgr.features.interpretation.person_cards import parse_summary_md
 from mailmgr.features.interpretation.person_targets import (
     automatic_addresses,
     direct_counts,
@@ -216,6 +217,14 @@ class PeopleReader:
         direct = direct_counts(self.conn, self.my_addresses, cutoff=self.cutoff)
         candidates = [a for a in contacts if direct.get(a, 0) >= self.min_direct]
         auto = automatic_addresses(self.conn, candidates, cutoff=self.cutoff)
+        visible_cards = (
+            {
+                str(r[0])
+                for r in self.conn.execute("SELECT address FROM person_card WHERE status='done' AND hidden=0")
+            }
+            if _has_table(self.conn, "person_card")
+            else set()
+        )
         sigs = self._signature_rows(list(contacts))
 
         entries: list[_PersonEntry] = []
@@ -235,7 +244,7 @@ class PeopleReader:
                 title=fields.title,
                 direct=dir_n,
                 sent=sent_n,
-                detail=dir_n >= self.min_direct and addr not in auto,
+                detail=dir_n >= self.min_direct and addr not in auto and addr in visible_cards,
             )
             entries.append(_PersonEntry(summary, last_at, names, past))
         return entries
@@ -341,7 +350,9 @@ class PeopleReader:
         last_ym = year_month(stat["last_at"])
 
         direct_n = self._direct_count_one(addr)
-        is_detail = direct_n >= self.min_direct and not is_automatic(self.conn, addr, cutoff=self.cutoff)
+        eligible = direct_n >= self.min_direct and not is_automatic(self.conn, addr, cutoff=self.cutoff)
+        work_summary, role_map = self._detail_content(addr) if eligible else (None, {})
+        has_detail = work_summary is not None
 
         names = tuple(json.loads(contact["names"] or "[]"))
         sigs = self._signature_rows([addr]).get(addr, [])
@@ -362,7 +373,7 @@ class PeopleReader:
             if team or fields.title:
                 history = [HistoryRow(first_ym, None, name, team, fields.title)]
 
-        threads = self._threads(addr)
+        threads = self._threads(addr, role_map if has_detail else {})
         summary = PersonSummary(
             address=addr,
             name=name,
@@ -371,7 +382,7 @@ class PeopleReader:
             title=fields.title,
             direct=direct_n,
             sent=sent_n,
-            detail=is_detail,
+            detail=has_detail,
         )
         return PersonCard(
             summary=summary,
@@ -379,9 +390,30 @@ class PeopleReader:
             last=last_ym,
             thread_count=len(threads),
             history=history,
-            work_summary=None,
+            work_summary=work_summary,
             threads=threads,
         )
+
+    def _detail_content(self, addr: str) -> tuple[builtins.list[str] | None, dict[int, str]]:
+        if not _has_table(self.conn, "person_card"):
+            return None, {}
+        row = self.conn.execute(
+            "SELECT summary_md FROM person_card WHERE address=? AND status='done' AND hidden=0",
+            (addr,),
+        ).fetchone()
+        if row is None:
+            return None, {}
+        lines = parse_summary_md(str(row["summary_md"] or ""))
+        if not lines:
+            return None, {}
+        roles = {
+            int(r["thread_id"]): str(r["role"])
+            for r in self.conn.execute(
+                "SELECT thread_id, role FROM person_card_role WHERE address=?", (addr,)
+            )
+            if str(r["role"] or "").strip()
+        }
+        return lines, roles
 
     def _direct_count_one(self, addr: str) -> int:
         if not self.my_addresses:
@@ -400,7 +432,8 @@ class PeopleReader:
         ).fetchone()
         return int(row[0]) if row else 0
 
-    def _threads(self, addr: str) -> builtins.list[ThreadLine]:
+    def _threads(self, addr: str, roles: dict[int, str] | None = None) -> builtins.list[ThreadLine]:
+        role_map = roles or {}
         from_sql, where_sql = eligible_sent_from(self.conn, self.cutoff)
         has_tc = _has_table(self.conn, "thread_card")
         tc_col = "MAX(CASE WHEN tc.thread_id IS NOT NULL THEN 1 ELSE 0 END) AS has_card" if has_tc else "0"
@@ -427,7 +460,7 @@ class PeopleReader:
                 start=year_month(r["min_at"]),
                 end=year_month(r["max_at"]),
                 has_card=bool(r[4]),
-                role=None,
+                role=role_map.get(int(r["thread_id"])),
             )
             for r in rows
         ]
