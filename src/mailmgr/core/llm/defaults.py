@@ -11,6 +11,9 @@ from mailmgr.core.llm.config import CLI_KINDS, Endpoint, EndpointKind, StageConf
 NEMOTRON_ENDPOINT = "nvidia"
 NEMOTRON_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 JUDGE_STAGE_NAMES = frozenset({"qa_eval_judge", "qa_eval_judge_external", "qa_eval_judge_backup"})
+# 채점은 같은 답에 같은 판정을 내도록 온도 0(2026-12-14 사용자 결정). 온도를 주지 않으면 모델 기본값으로
+# 불려 같은 보고서를 다시 채점만 해도 판정 32~38개(약 ±3점)가 바뀌었다(bl1213). CLI 연결에는 보내지 않는다.
+JUDGE_TEMPERATURE = 0.0
 
 
 def prefer_nemotron(default: StageConfig, endpoints: Collection[str]) -> StageConfig:
@@ -18,7 +21,13 @@ def prefer_nemotron(default: StageConfig, endpoints: Collection[str]) -> StageCo
     if default.stage not in JUDGE_STAGE_NAMES or NEMOTRON_ENDPOINT not in endpoints:
         return default
     return replace(
-        default, endpoint=NEMOTRON_ENDPOINT, model=NEMOTRON_MODEL, effort=None, max_tokens=1024, timeout=60
+        default,
+        endpoint=NEMOTRON_ENDPOINT,
+        model=NEMOTRON_MODEL,
+        effort=None,
+        max_tokens=1024,
+        timeout=60,
+        temperature=JUDGE_TEMPERATURE,
     )
 
 
@@ -69,6 +78,7 @@ def _external_judge_stage(stage: str, endpoint: str, model: str, effort: str | N
         retries=1,
         thinking=False,
         response_format="json",
+        temperature=JUDGE_TEMPERATURE,
     )
 
 
@@ -207,6 +217,7 @@ def default_stages() -> dict[str, StageConfig]:
             retries=1,
             thinking=False,
             response_format="json",
+            temperature=JUDGE_TEMPERATURE,
         ),
         # 외부 채점은 Codex CLI, 막히면 Claude Code CLI(2026-11-18 사용자 결정, 중요한 측정만).
         _external_judge_stage("qa_eval_judge_external", "codex", "gpt-6-luna", "low"),
