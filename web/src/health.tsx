@@ -17,7 +17,7 @@ const STAGE: Record<string, string> = {
   'attachments.lineage': '문서 계보',
   'interpretation.files': '이미지·첨부 설명', 'interpretation.mails': '메일 요약',
   'interpretation.thread_cards': '스레드 카드',
-  'interpretation.signatures': '서명 정리', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인',
+  'interpretation.signatures': '서명 정리', 'interpretation.person_cards': '인물 카드', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인',
   'ingestion.pst_capture': 'PST 가져오기', 'app.pending_pst': '대기 PST 읽기', 'app.outlook_sync': 'Outlook 동기화',
   'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.first_batch': '첫 배치 가져오기',
 }

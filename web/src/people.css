@@ -1,0 +1,279 @@
+.people-layout {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 16px;
+  height: calc(100vh - 110px);
+  min-height: 480px;
+}
+
+.people-list-pane {
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.people-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-bottom: 1px solid #eef0f4;
+}
+
+.people-controls input[type="search"] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 0.9rem;
+}
+
+.people-sort {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+  color: #4b5563;
+}
+
+.people-sort select {
+  flex: 1;
+  padding: 5px 8px;
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 0.85rem;
+}
+
+.people-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.people-row {
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  font: inherit;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.people-row:hover {
+  background: #f5f7ff;
+}
+
+.people-row.active {
+  background: #e8efff;
+  border-color: #c7d2fe;
+}
+
+.people-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.people-row-name {
+  font-weight: 600;
+  color: #111827;
+}
+
+.people-row-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: #6b7280;
+}
+
+.people-row-affil {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.people-row-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: #374151;
+}
+
+.people-badge {
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e8efff;
+  color: #2563eb;
+  white-space: nowrap;
+}
+
+.people-detail-pane {
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.people-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.people-header-affil {
+  font-weight: 400;
+  color: #4b5563;
+}
+
+.people-address {
+  margin: 4px 0;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.86rem;
+  color: #4b5563;
+}
+
+.people-stats {
+  margin: 4px 0 0;
+  font-size: 0.88rem;
+}
+
+.people-section h4 {
+  margin: 0 0 10px;
+  font-size: 0.96rem;
+}
+
+.people-period {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: #4b5563;
+}
+
+.people-summary-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.people-summary-list li {
+  margin-bottom: 4px;
+}
+
+.people-mails-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.people-mails-header h4 {
+  margin: 0;
+}
+
+.people-mailbox-link {
+  font-size: 0.88rem;
+  color: #2563eb;
+  text-decoration: none;
+}
+
+.people-mailbox-link:hover {
+  text-decoration: underline;
+}
+
+.people-mails-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.people-mail-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid #eef0f4;
+  font-size: 0.9rem;
+}
+
+.people-mail-row:last-child {
+  border-bottom: 0;
+}
+
+.people-mail-row a {
+  color: #1f2937;
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.people-mail-row a:hover {
+  color: #2563eb;
+  text-decoration: underline;
+}
+
+.people-dir {
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.people-dir-sent {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+.people-dir-received {
+  background: #f3f4f6;
+  color: #4b5563;
+}
+
+.people-more {
+  margin-top: 10px;
+  text-align: center;
+}
+
+.people-more button {
+  border: 1px solid #c7d2fe;
+  background: #f5f7ff;
+  color: #1f2937;
+  border-radius: 8px;
+  padding: 5px 12px;
+  font: inherit;
+  font-size: 0.86rem;
+  cursor: pointer;
+}
+
+.people-more button:hover {
+  background: #e8efff;
+}
+
+.people-empty {
+  padding: 16px;
+  text-align: center;
+}
+
+@media (max-width: 900px) {
+  .people-layout {
+    grid-template-columns: 1fr;
+    height: auto;
+  }
+}

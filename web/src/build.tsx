@@ -34,7 +34,7 @@ type Build = { id: number; kind: string; state: string; error: string | null; pa
 type Failure = { id: number; step_id: number; label: string; error: string; attempts: number }
 type StageProgress = { kind: string; state: string; processed: number; cumulative: number; last_at: string | null; error: string | null; rate_wait_seconds?: number | null; deferred?: boolean }
 const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', cancelled: '취소됨', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
-const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 가져오기', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 설명', 'interpretation.mails': '메일 요약', 'interpretation.signatures': '서명 정리', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
+const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 가져오기', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 설명', 'interpretation.mails': '메일 요약', 'interpretation.signatures': '서명 정리', 'interpretation.person_cards': '인물 카드', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
 const RUN_RESULT: Record<string, string> = { com: 'COM 동기화', pst_fallback: '대체 PST', skipped: '건너뜀', failed: '동기화 실패', pst: '대기 PST 읽기', locked: 'Outlook이 사용 중 · 야간에 다시 시도' }
 const BUILD_KIND: Record<string, string> = { initial: '처음 가져오기', pst_add: 'PST 추가', retry: '실패 항목 재시도', rebuild_index: '검색 색인 다시 만들기', hourly: '1시간 수집', nightly: '야간 동기화', sync: '지금 동기화' }
 BUILD_KIND.rules = '등재 규칙 적용'
@@ -204,6 +204,37 @@ function InterpretationParallelPanel() {
     <p>AI 정리 단계(이미지·첨부 설명·스레드 카드·메일 요약)가 모두 사내·외부 API 연결을 쓰면 여러 항목을 동시에 정리합니다. 로컬 Ollama를 쓰는 단계가 하나라도 있으면 한 항목씩 합니다. 등재 판정도 사내·외부 API 연결을 쓰면 다음 메일 여러 통을 동시에 판정합니다. 요청 수는 연결의 분당 요청 수 한도를 넘지 않습니다.</p></Titled>
     <label>동시 처리 수(1~32)<input type="number" min={1} max={32} step={1} value={value} disabled={pending || !data} onChange={(e) => setInput(e.target.value)} /></label>
     <div className="actions"><button disabled={pending || !data || !valid} onClick={() => void save()}>동시 처리 수 저장</button></div>
+    {(message || error) && <p role="status">{message || error}</p>}
+  </section>
+}
+
+function PeopleSettingsPanel() {
+  const { data, error, refresh } = useRemote<{ detail_min_direct: number; input_chars: number }>('/settings/people', true)
+  const [minDirect, setMinDirect] = useState<string | null>(null)
+  const [inputChars, setInputChars] = useState<string | null>(null)
+  const [pending, setPending] = useState(false)
+  const [message, setMessage] = useState('')
+  const minVal = minDirect ?? (data ? String(data.detail_min_direct) : '')
+  const charsVal = inputChars ?? (data ? String(data.input_chars) : '')
+  const minNum = Number(minVal)
+  const charsNum = Number(charsVal)
+  const valid =
+    Number.isInteger(minNum) && minNum >= 1 && minNum <= 100 &&
+    Number.isInteger(charsNum) && charsNum >= 500 && charsNum <= 100000
+  const save = async () => {
+    setPending(true); setMessage('')
+    try {
+      await request('/settings/people', { detail_min_direct: minNum, input_chars: charsNum }, undefined, 'PUT')
+      await refresh(); setMinDirect(null); setInputChars(null)
+      setMessage('인물 카드 설정을 저장했습니다. 다음 해석 차례부터 적용됩니다.')
+    } catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  return <section className="card setup-form"><Titled title="인물 카드">
+    <p>나에게 직접(받는 사람) 보낸 메일 수가 기준 이상인 사람만 AI로 업무 요약과 스레드 역할을 만듭니다.</p></Titled>
+    <label>상세 카드 최소 직접 메일 수(1~100)<input type="number" min={1} max={100} step={1} value={minVal} disabled={pending || !data} onChange={(e) => setMinDirect(e.target.value)} /></label>
+    <label>호출당 입력 글자 상한(500~100000)<input type="number" min={500} max={100000} step={500} value={charsVal} disabled={pending || !data} onChange={(e) => setInputChars(e.target.value)} /></label>
+    <div className="actions"><button disabled={pending || !data || !valid} onClick={() => void save()}>인물 카드 설정 저장</button></div>
     {(message || error) && <p role="status">{message || error}</p>}
   </section>
 }
@@ -655,7 +686,7 @@ export function SettingsView() {
         {tab === 'LLM 단계' && <LlmSettings />}
         {tab === '에이전트' && <AgentSettings />}
         {tab === '도구' && <ToolSettings />}
-        {tab === '성능' && <><div className="card"><InterpretationParallelPanel /></div><div className="card"><GpuSettings /></div></>}
+        {tab === '성능' && <><div className="card"><InterpretationParallelPanel /></div><div className="card"><PeopleSettingsPanel /></div><div className="card"><GpuSettings /></div></>}
         {tab === '검색 품질' && <div className="card"><SearchQuality /></div>}
         {tab === '데이터 관리' && <><RebuildSettings /><div className="card reset-zone"><ResetPanel /></div></>}
       </div>

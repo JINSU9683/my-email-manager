@@ -85,7 +85,7 @@ SETTINGS_TABS = {
     ),
     "프로필": ("/api/settings/profile",),
     "일정": ("/api/settings/interpretation-schedule", "/api/sources", "/api/schedule"),
-    "성능": ("/api/settings/interpretation-parallel", "/api/settings/gpu"),
+    "성능": ("/api/settings/interpretation-parallel", "/api/settings/people", "/api/settings/gpu"),
     "검색 품질": (
         "/api/search/evaluation/recent",
         "/api/search/evaluation/questions",
