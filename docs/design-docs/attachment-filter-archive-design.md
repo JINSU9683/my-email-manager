@@ -2,7 +2,7 @@
 type: Design
 title: 첨부 확장자 거르기와 압축 파일 열기
 description: 고른 확장자의 첨부를 처리·색인에서 빼는 설정(색인은 소급, 해석은 앞으로만), zip·tar 계열·7z 안 파일을 해시 단위로 처리하고 밖에는 압축의 일부로 보이는 방식, 처리할 안 파일 5개 고르기, 암호 압축·안전 상한
-status: draft
+status: accepted
 last_updated: 2026-12-14
 ---
 
