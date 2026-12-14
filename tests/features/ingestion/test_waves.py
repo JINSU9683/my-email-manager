@@ -80,6 +80,10 @@ class NoSignatures(NoInterpretation):
     kind = "interpretation.signatures"
 
 
+class NoPersonCards(NoInterpretation):
+    kind = "interpretation.person_cards"
+
+
 def factory(store: Store, settings: Settings) -> dict:
     fake = FakeEmbedding()
     return {
@@ -96,6 +100,7 @@ def factory(store: Store, settings: Settings) -> dict:
         ),
         "interpretation.recent": NoInterpretation(),
         "interpretation.signatures": NoSignatures(),
+        "interpretation.person_cards": NoPersonCards(),
     }
 
 

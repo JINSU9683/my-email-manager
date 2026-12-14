@@ -71,7 +71,11 @@ def test_hourly_runs_ai_in_weekend_window_with_time_left(
                 (bid,),
             )
         ]
-        assert steps == (["interpretation.recent", "interpretation.signatures"] if runs else [])
+        assert steps == (
+            ["interpretation.recent", "interpretation.signatures", "interpretation.person_cards"]
+            if runs
+            else []
+        )
 
 
 @pytest.mark.parametrize("state", ["queued", "running", "paused", "failed"])
@@ -173,6 +177,7 @@ def test_nightly_runs_pending_before_sync_and_records_fallback(
         *WAVE_PIPELINE,
         "interpretation.recent",
         "interpretation.signatures",
+        "interpretation.person_cards",
         "ingestion.okf_render",
         "search.index",
     ]

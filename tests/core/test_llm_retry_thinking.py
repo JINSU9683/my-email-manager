@@ -109,6 +109,7 @@ def test_retry_thinking_default_only_for_interpretation_stages() -> None:
     assert {name for name, st in default_stages().items() if st.retry_thinking} == {
         "mail_interpretation",
         "thread_card",
+        "person_card",
         "image_text",
     }
 

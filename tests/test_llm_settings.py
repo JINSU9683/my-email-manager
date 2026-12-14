@@ -138,6 +138,7 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "thread_card_issues",
             "thread_card_detail",
             "signature_fields",
+            "person_card",
             "query_rewrite",
             "eval_question",
             "qa_eval_judge",
