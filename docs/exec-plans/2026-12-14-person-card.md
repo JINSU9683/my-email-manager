@@ -2,7 +2,7 @@
 type: Execution Plan
 title: 인물 카드와 사람 탭 구현
 description: 서명 첫 사용 시각, 기본 카드(코드)·상세 카드(LLM 단계 person_card, 사람당 한 번·입력 상한·새 메일만 갱신), 사람 API와 사람 탭 화면, 호출 수 검증까지의 작업 순서
-status: active
+status: completed
 last_updated: 2026-12-14
 ---
 
@@ -50,11 +50,11 @@ last_updated: 2026-12-14
 **Interfaces:**
 - Produces: `contact_signature.first_at` — 그 주소가 그 서명 글을 처음 쓴 메일 시각(보낸 시각, 없으면 받은 시각). 새 메일 저장 때 더 이른 값이면 갱신. 마이그레이션이 기존 메일로 한 번 채우고, 못 찾으면 `last_at`.
 
-- [ ] **Step 1: 실패하는 시험** — `test_first_at_tracks_earliest_use`(같은 서명 3통, 가운데 날짜 메일을 마지막에 저장해도 `first_at`은 가장 이른 날짜), `test_backfill_first_at`(마이그레이션 뒤 채워짐, 못 찾으면 `last_at`).
-- [ ] **Step 2: 실패 확인** — `uv run pytest tests/features/ingestion/test_contacts.py -v` FAIL.
-- [ ] **Step 3: 구현** — 위 Interfaces.
-- [ ] **Step 4: 통과 확인** — 같은 명령 PASS.
-- [ ] **Step 5: 커밋** — `feat: 주소록 서명에 처음 쓴 시각을 더한다`
+- [x] **Step 1: 실패하는 시험** — `test_first_at_tracks_earliest_use`(같은 서명 3통, 가운데 날짜 메일을 마지막에 저장해도 `first_at`은 가장 이른 날짜), `test_backfill_first_at`(마이그레이션 뒤 채워짐, 못 찾으면 `last_at`).
+- [x] **Step 2: 실패 확인** — `uv run pytest tests/features/ingestion/test_contacts.py -v` FAIL.
+- [x] **Step 3: 구현** — 위 Interfaces.
+- [x] **Step 4: 통과 확인** — 같은 명령 PASS.
+- [x] **Step 5: 커밋** — `73064f6f` `feat: 주소록 서명에 처음 쓴 시각을 더한다`
 
 ### Task 2: 기본 카드 읽기(코드)
 
@@ -74,11 +74,11 @@ last_updated: 2026-12-14
   - `PeopleReader(conn, my_addresses: frozenset[str], min_direct: int)` 메서드: `list(q: str, sort: Literal["direct","name","recent"], cursor: str | None, limit: int = 50) -> tuple[list[PersonSummary], str | None]`, `card(address: str) -> PersonCard | None`, `mails(address: str, cursor: str | None, limit: int = 20)`(보낸·받은 대상 메일, 방향 표시).
 - Produces (`features/interpretation/person_targets.py`): `is_automatic(conn, address: str) -> bool`, `direct_counts(conn, my_addresses: frozenset[str]) -> dict[str, int]`, `detail_targets(conn, my_addresses: frozenset[str], min_direct: int) -> list[str]`. app 읽기 포트와 Task 4 작업이 이것만 쓴다(규칙 한 곳).
 
-- [ ] **Step 1: 실패하는 시험** — `test_history_rows_ignores_blank_title`(선임·빈칸·선임·책임 → 두 줄), `test_history_rows_joins_org_dept`(기관·부서를 달리 나눈 두 서명이 한 팀), `test_card_threads_only_sent`(받기만 한 스레드 없음, 최근 순, 기간 년-월), `test_direct_count_any_of_my_addresses_case_insensitive`, `test_no_profile_addresses_means_no_detail`, `test_excluded_mail_leaves_card`, `test_automatic_sender_not_detail`(결재 알림형 주소 22통이어도 `detail=False`).
-- [ ] **Step 2: 실패 확인** — 두 시험 파일 FAIL.
-- [ ] **Step 3: 구현** — 대상 메일 범위는 기존 질문 읽기와 같은 등재 범위 조건을 쓴다(복원 메일 제외).
-- [ ] **Step 4: 통과 확인** — PASS.
-- [ ] **Step 5: 커밋** — `feat: 인물 기본 카드와 사람 목록을 읽는다`
+- [x] **Step 1: 실패하는 시험** — `test_history_rows_ignores_blank_title`(선임·빈칸·선임·책임 → 두 줄), `test_history_rows_joins_org_dept`(기관·부서를 달리 나눈 두 서명이 한 팀), `test_card_threads_only_sent`(받기만 한 스레드 없음, 최근 순, 기간 년-월), `test_direct_count_any_of_my_addresses_case_insensitive`, `test_no_profile_addresses_means_no_detail`, `test_excluded_mail_leaves_card`, `test_automatic_sender_not_detail`(결재 알림형 주소 22통이어도 `detail=False`).
+- [x] **Step 2: 실패 확인** — 두 시험 파일 FAIL.
+- [x] **Step 3: 구현** — 대상 메일 범위는 기존 질문 읽기와 같은 등재 범위 조건을 쓴다(복원 메일 제외).
+- [x] **Step 4: 통과 확인** — PASS.
+- [x] **Step 5: 커밋** — `55b05998` `feat: 인물 기본 카드와 사람 목록을 읽는다`
 
 ### Task 3: 사람 API
 
@@ -92,11 +92,11 @@ last_updated: 2026-12-14
 - Produces: `GET /api/people?q=&sort=direct|name|recent&cursor=` → `{"items":[PersonSummary…], "next": cursor}`; `GET /api/people/{address}` → `PersonCard`(JSON, 없으면 404); `GET /api/people/{address}/mails?cursor=` → `{"items":[{"id","subject","at","direction":"sent"|"received"}], "next"}`. 검색 `q`는 기존 사람 색인(`person_fts`, 임베딩 준비됐으면 `person_vec`)을 쓴다.
 - 모든 경로는 요청 스레드에서 읽기 연결로 읽는다. 목록의 통수 집계는 짧게 캐시한다(기존 StaleCache 등 응답성 지침의 틀).
 
-- [ ] **Step 1: 실패하는 시험** — 세 경로 왕복, 정렬, 커서, 404, 설정 저장·검증(0·101 거부), 이벤트 루프 가드(`tests/test_event_loop_guard.py`의 방식으로 새 경로가 루프를 막지 않음).
-- [ ] **Step 2: 실패 확인** — FAIL.
-- [ ] **Step 3: 구현**.
-- [ ] **Step 4: 통과 확인** — `uv run pytest tests/test_people_api.py tests/test_event_loop_guard.py -q` PASS.
-- [ ] **Step 5: 커밋** — `feat: 사람 목록·인물 카드·주고받은 메일 API를 더한다`
+- [x] **Step 1: 실패하는 시험** — 세 경로 왕복, 정렬, 커서, 404, 설정 저장·검증(0·101 거부), 이벤트 루프 가드(`tests/test_event_loop_guard.py`의 방식으로 새 경로가 루프를 막지 않음).
+- [x] **Step 2: 실패 확인** — FAIL.
+- [x] **Step 3: 구현**.
+- [x] **Step 4: 통과 확인** — `uv run pytest tests/test_people_api.py tests/test_event_loop_guard.py -q` PASS.
+- [x] **Step 5: 커밋** — `8ab0f9a7` `feat: 사람 목록·인물 카드·주고받은 메일 API를 더한다`
 
 ### Task 4: 상세 카드 LLM 단계와 작업
 
@@ -115,7 +115,7 @@ last_updated: 2026-12-14
   - 대상: `detail_targets`(Task 2)이면서 (카드 없음 또는 `covered_mail_id` 뒤 요약 끝난 새 보낸 메일 있음). 기준 밖이 된 사람은 `hidden=1`.
 - 실패 항목 다시 시도(`retry_failed`)에 `interpretation.person_cards`를 더한다.
 
-- [ ] **Step 1: 실패하는 시험**(가짜 모델)
+- [x] **Step 1: 실패하는 시험**(가짜 모델)
   - `test_first_build_one_call_per_person`(상한 안 3명 → 호출 3)
   - `test_over_budget_split_and_continue`(입력 30,000자 사람 → 3번 호출, 각 입력 ≤ 12,000자, 두 번째부터 앞 카드 포함)
   - `test_update_sends_only_new_mails_and_keeps_other_roles`(한 스레드에만 새 메일 → 입력에 그 스레드만, 다른 역할 글자 그대로)
@@ -123,10 +123,10 @@ last_updated: 2026-12-14
   - `test_automatic_and_below_threshold_get_no_call`
   - `test_daily_person_updates_not_more_than_thread_card_updates`(하루 새 메일 시뮬레이션: 다시 만든 인물 카드 수 ≤ 다시 만든 스레드 카드 수)
   - `test_window_and_stop_respected`
-- [ ] **Step 2: 실패 확인** — FAIL.
-- [ ] **Step 3: 구현** — 프롬프트는 개조식 업무 요약(첫 줄 맡은 일, 시기별 주요 일 `YYYY-MM`, 마지막 줄 "최근: …") 500자 이내, 역할 40자 안팎 한 줄. 평가 문항·측정 DB 사례를 예시로 넣지 않는다(일반 예시만).
-- [ ] **Step 4: 통과 확인** — 같은 파일과 `uv run pytest tests/features/interpretation tests/test_build.py -q` PASS.
-- [ ] **Step 5: 커밋** — `feat: 상세 인물 카드를 해석 시간대에 LLM으로 만든다`
+- [x] **Step 2: 실패 확인** — FAIL.
+- [x] **Step 3: 구현** — 프롬프트는 개조식 업무 요약(첫 줄 맡은 일, 시기별 주요 일 `YYYY-MM`, 마지막 줄 "최근: …") 500자 이내, 역할 40자 안팎 한 줄. 평가 문항·측정 DB 사례를 예시로 넣지 않는다(일반 예시만).
+- [x] **Step 4: 통과 확인** — 같은 파일과 `uv run pytest tests/features/interpretation tests/test_build.py -q` PASS.
+- [x] **Step 5: 커밋** — `7110bdcc` `feat: 상세 인물 카드를 해석 시간대에 LLM으로 만든다`
 
 ### Task 5: 카드에 상세 내용 잇기
 
@@ -134,9 +134,9 @@ last_updated: 2026-12-14
 - Modify: `src/mailmgr/app/people_read.py`(`work_summary`·`role` 채우기, `hidden` 카드 제외), `src/mailmgr/app/build/api.py`(설정 → AI 단계 목록에 `person_card`가 보이는지 확인)
 - Test: `tests/test_people_read.py`(추가)
 
-- [ ] **Step 1: 실패하는 시험** — `test_card_includes_summary_and_roles_when_detail`, `test_hidden_card_not_shown_but_kept`(기준 아래 → 숨김, 다시 넘으면 같은 행 이어 씀), `test_llm_stage_listed`.
-- [ ] **Step 2~4** — FAIL 확인 → 구현 → PASS.
-- [ ] **Step 5: 커밋** — `feat: 인물 카드에 업무 요약과 스레드 역할을 잇는다`
+- [x] **Step 1: 실패하는 시험** — `test_card_includes_summary_and_roles_when_detail`, `test_hidden_card_not_shown_but_kept`(기준 아래 → 숨김, 다시 넘으면 같은 행 이어 씀), `test_llm_stage_listed`.
+- [x] **Step 2~4** — FAIL 확인 → 구현 → PASS.
+- [x] **Step 5: 커밋** — `96a43ac7` `feat: 인물 카드에 업무 요약과 스레드 역할을 잇는다`
 
 ### Task 6: 사람 탭 화면
 
@@ -149,18 +149,18 @@ last_updated: 2026-12-14
 - Consumes: Task 3 API.
 - Produces: 설계 5절 배치. 왼쪽 목록(검색·정렬·상세 표시), 오른쪽 카드(머리, **이력 표: 기간·팀·직책**, 업무 요약 개조식, 함께한 스레드 표: 기간·스레드·역할, 처음 15개 + 더 보기), 아래 주고받은 메일 최근 20통과 메일함 참여자 필터 링크(기존 메일함 해시 형식). 스레드 제목은 카드가 있으면 `#cards/{thread_id}` 링크.
 
-- [ ] **Step 1: 실패하는 브라우저 시험** — 목록·검색·카드·더 보기·메일함 링크·해시로 바로 열기·상세 없는 사람은 요약/역할 칸 없음.
-- [ ] **Step 2: 실패 확인** — `cd web && npm run build` 뒤 `MAILMGR_TEST_BROWSER=1 PLAYWRIGHT_BROWSERS_PATH=0 uv run pytest -n 0 -m "slow or not slow" tests/test_people_browser.py` FAIL.
-- [ ] **Step 3: 구현** — 기존 `useRemote`·`request`·탭 패턴을 따른다.
-- [ ] **Step 4: 통과 확인** — PASS, `cd web && npm run lint && npm run typecheck`.
-- [ ] **Step 5: 커밋** — `feat: 사람 탭과 인물 카드 화면을 더한다`
+- [x] **Step 1: 실패하는 브라우저 시험** — 목록·검색·카드·더 보기·메일함 링크·해시로 바로 열기·상세 없는 사람은 요약/역할 칸 없음.
+- [x] **Step 2: 실패 확인** — `cd web && npm run build` 뒤 `MAILMGR_TEST_BROWSER=1 PLAYWRIGHT_BROWSERS_PATH=0 uv run pytest -n 0 -m "slow or not slow" tests/test_people_browser.py` FAIL.
+- [x] **Step 3: 구현** — 기존 `useRemote`·`request`·탭 패턴을 따른다.
+- [x] **Step 4: 통과 확인** — PASS, `cd web && npm run lint && npm run typecheck`.
+- [x] **Step 5: 커밋** — `95576ed2` `feat: 사람 탭과 인물 카드 화면을 더한다`
 
 ### Task 7: 문서·검증·호출 수 측정
 
 **Files:**
 - Modify: `docs/ARCHITECTURE.md`, `overview/index.html`, `docs/CHANGELOG.md`, `docs/exec-plans/index.md`, 이 계획(`status`·결과), 설계 `status: accepted`, [주소록 설계](../design-docs/address-book-design.md)(`first_at` 한 줄), [도구 설명 모음](../design-docs/agent-qa-tools.md)은 바뀐 도구가 없으면 그대로
 
-- [ ] **Step 1: 문서** — 코드 확인 → ARCHITECTURE → overview 순서. CHANGELOG 한 항목.
-- [ ] **Step 2: 전체 시험 단계** — `uv run pytest`; 샘플 PST가 필요한 slow는 조정자에게 연결을 요청(ask)한 뒤 `uv run pytest -m "slow and not timing" -rs`; `uv run pytest -m timing -n 0 -rs`; 브라우저 전체. 실패 0(흔들림은 `-n 0` 단독 재실행 결과와 함께 보고).
-- [ ] **Step 3: 호출 수 측정** — 측정 DB 사본(조정자가 경로를 준다, 원본 금지)에서 LLM 없이 대상 계산: 상세 대상 수(자동 발신 제외 전·후), 사람별 입력 글자 수 분포, 예상 호출 수(묶음 포함). 같은 DB의 `ai_run`에서 `thread_card`·`thread_card_detail` 호출 수. 숫자만 보고.
-- [ ] **Step 4: 커밋과 보고** — `docs: 인물 카드 구현 상태를 문서에 맞춘다`. worker_done에 커밋 목록·시험 결과·측정 숫자·검증 못 한 항목. 실패가 남아 있으면 실패로 보고.
+- [x] **Step 1: 문서** — 코드 확인 → ARCHITECTURE → overview 순서. CHANGELOG 한 항목.
+- [x] **Step 2: 전체 시험 단계** — `uv run pytest`: 4,655 passed / 0 failed / 194 skipped; `uv run pytest -m "slow and not timing" -rs`: 51 passed / 0 failed / 4 skipped; `uv run pytest -m timing -n 0 -rs`: 74 passed / 0 failed / 9 skipped; 브라우저 전체: 162 passed / 0 failed / 1 skipped.
+- [x] **Step 3: 호출 수 측정** — `v1.4.0-bl1213` 사본(`person-card-check/data`, 빈 설정, 받는 사람 To 최다 주소를 "나"로 적용, LLM 미호출): 주소록 116명·기본 카드 108명, 상세 대상 자동 발신 제외 전 28명 → 자동 발신 5명 제외 → 23명, 입력 글자 수 합계 73,896자(중앙값 2,794자·최대 9,635자), 예상 호출 23회(전원 12,000자 이내 1회), 받기만 한 스레드 누출 0건, 같은 DB `ai_run`의 `thread_card` 971회 + `thread_card_detail` 532회 = 1,503회(예상 호출은 스레드 카드 호출의 1.53%).
+- [x] **Step 4: 커밋과 보고** — `docs: 인물 카드 구현 상태를 문서에 맞춘다`.

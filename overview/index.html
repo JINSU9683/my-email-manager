@@ -97,7 +97,7 @@
           </g>
 
           <!-- 웹 UI와 조립 계층 -->
-          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="웹 UI (P0부터 단계별)" data-desc="브라우저로 127.0.0.1에 접속해 쓰는 화면입니다. 지금은 메일함(구축 뒤 기본 화면), 스레드 카드, 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축(가져오기), 설정(내 메일·AI 설정·관리, 메뉴 검색 지원) 탭이 있습니다. 토픽, 초안함, 할 일 탭은 P3 이후입니다.">
+          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="웹 UI (P0부터 단계별)" data-desc="브라우저로 127.0.0.1에 접속해 쓰는 화면입니다. 지금은 메일함(구축 뒤 기본 화면), 스레드 카드, 사람(인물 카드·주고받은 메일), 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축(가져오기), 설정(내 메일·AI 설정·관리, 메뉴 검색 지원) 탭이 있습니다. 토픽, 초안함, 할 일 탭은 P3 이후입니다.">
             <rect x="200" y="8" width="272" height="40" rx="10"/>
             <text x="336" y="33" text-anchor="middle">웹 UI · 브라우저(127.0.0.1)</text>
           </g>
@@ -167,7 +167,7 @@
               <rect class="layer-wiki" x="212" y="328" width="252" height="26" rx="6"/>
               <text class="svg-layer-text" x="338" y="346" text-anchor="middle">위키층</text>
             </g>
-            <g class="svg-module" tabindex="0" role="button" data-title="AI층" data-desc="등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약과 메일 해석 문서, 스레드 카드(P3 구현). LLM이 메일·스레드·첨부 단위로 만들며 항목별로 다시 만들 수 있습니다.">
+            <g class="svg-module" tabindex="0" role="button" data-title="AI층" data-desc="등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약과 메일 해석 문서, 스레드 카드(P3 구현), 상세 인물 카드. LLM이 메일·스레드·인물·첨부 단위로 만들며 항목별로 다시 만들 수 있습니다.">
               <rect class="layer-ai" x="212" y="358" width="252" height="26" rx="6"/>
               <text class="svg-layer-text" x="338" y="376" text-anchor="middle">AI층</text>
             </g>
@@ -225,7 +225,7 @@
       <div class="layer-board">
         <ol class="layer-stack">
           <li class="layer-item layer-wiki"><strong>위키층 (계획)</strong><span>스레드 페이지(요약·관계도), 토픽 다이제스트, 인물·메모리 페이지</span><em>LLM이 여러 메일을 종합 · 재구축 가능</em></li>
-          <li class="layer-item layer-ai"><strong>AI층</strong><span>등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약·메일 해석 문서, 스레드 카드(P3 구현)</span><em>LLM이 메일·스레드·첨부 단위로 생성 · 항목별 재생성 가능</em></li>
+          <li class="layer-item layer-ai"><strong>AI층</strong><span>등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약·메일 해석 문서, 스레드 카드(P3 구현), 상세 인물 카드</span><em>LLM이 메일·스레드·인물·첨부 단위로 생성 · 항목별 재생성 가능</em></li>
           <li class="layer-item layer-norm"><strong>정규화층</strong><span>스레드, 새 본문과 인용 블록, 서명, 메일 Markdown, 첨부 텍스트 문서</span><em>규칙으로 계산 · 규칙 재실행으로 재생성</em></li>
           <li class="layer-item layer-raw"><strong>원본층</strong><span>메일함에서 가져온 그대로(MAPI 속성, 원본 본문, 첨부 파일)</span><em>다시 만들 수 없음 · 앱이 절대 수정하지 않음</em></li>
         </ol>
@@ -670,6 +670,7 @@
           <tr><td>지식·위키(스레드 요약, 토픽)</td><td><span class="badge badge-planned">계획</span></td><td>P3(스레드 카드 위에서)</td></tr>
           <tr><td>질문 탭 / 명령과 회신 인터뷰</td><td><span class="badge badge-done">구현</span></td><td>자동 완성과 색칩, 내장 명령, 답장 모드, 방안 확인과 초안 작성. 실제 스레드 확인 대기</td></tr>
           <tr><td>이슈 단위 스레드 카드(조정 기간)</td><td><span class="badge badge-done">구현</span></td><td>형식 판 2 이슈 표·단계 <code>thread_card_issues</code>·LangGraph 증분 갱신 에이전트·<code>debug issue-card</code> 명령·카드 탭 이슈 목록과 근거 맥락 팝업. 야간 빌드·검색·질문 연동은 조정 뒤 결정</td></tr>
+          <tr><td>인물 카드와 사람 탭</td><td><span class="badge badge-done">구현</span></td><td>서명 첫 사용 시각(<code>first_at</code>), 모든 발신자의 기본 카드(이력 표·함께한 스레드), 나에게 직접 5통 이상·비자동 발신자의 상세 카드(해석 시간대 LLM 단계 <code>person_card</code>, 메일 요약만 입력·12,000자 분할·새 메일만 갱신), 사람 탭(<code>#people</code>)과 설정 → 성능 항목</td></tr>
           <tr><td>업무 보조(야간 회신 판단, 초안함·Outlook 저장, 액션 아이템)</td><td><span class="badge badge-planned">계획</span></td><td>P3</td></tr>
           <tr><td>지식·위키(장기 메모리, 인물·관계, 개체 카드)</td><td><span class="badge badge-planned">계획</span></td><td>P4</td></tr>
         </tbody>

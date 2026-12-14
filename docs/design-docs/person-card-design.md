@@ -2,7 +2,7 @@
 type: Design
 title: 인물 카드와 사람 탭
 description: 사람마다 이름·팀·직책 이력과 그 사람이 보낸 메일 기준의 함께한 스레드를 보이는 인물 카드, 나에게 직접 5통 이상인 사람만 LLM으로 업무 요약·역할을 쓰는 상세 카드, 입력 상한과 새 메일만 보내는 갱신, 사람 탭 화면
-status: draft
+status: accepted
 last_updated: 2026-12-14
 ---
 
