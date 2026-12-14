@@ -488,6 +488,7 @@ def test_repeat_reports_judged_and_unknown_denominators_by_type(repeat_cli, tmp_
         "judged_correct": {"mean": 1.0, "min": 1, "max": 1},
         "unknown_questions": 2,
         "unknown_correct": {"mean": 1.0, "min": 1, "max": 1},
+        "unknown_correct_v2": {"mean": 1.0, "min": 1, "max": 1},
     }
 
 

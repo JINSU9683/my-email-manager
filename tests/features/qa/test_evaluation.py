@@ -164,6 +164,7 @@ def test_aggregate_reports_mean_min_max_and_per_question_counts():
         "judged_correct": {"mean": 2 / 3, "min": 0, "max": 1},
         "unknown_questions": 0,
         "unknown_correct": {"mean": 0.0, "min": 0, "max": 0},
+        "unknown_correct_v2": {"mean": 0.0, "min": 0, "max": 0},
     }
     assert got["unknown"] == got["failed"] == {"mean": 0.0, "min": 0, "max": 0}
     assert evaluation.aggregate([])["runs"] == 0
@@ -238,6 +239,7 @@ def test_outcomes_are_not_stored_in_eval_run(eval_db):
             "unknown": False,
             "unknown_correct": None,
             "failed": False,
+            "unknown_correct_v2": None,
         }
     }
     persistence.save_eval(eval_db.writer, summary)

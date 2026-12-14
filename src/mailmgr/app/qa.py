@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from queue import Queue
 from threading import Lock
@@ -273,6 +274,19 @@ def build_judge(
     """일반 답변과 요약·정리 문항의 채점 단계를 고른다."""
     caller = _JudgeCaller(data_dir, config, lease, endpoints)
 
+    def unknown_judge(stage: str) -> evaluation.UnknownJudge:
+        """모름 정답 문항의 partial 답 판정(2026-12-14). 사실 판정과 같은 단계에 조건마다 다른 지시를 쓴다."""
+
+        def judge(request: evaluation.UnknownRequest) -> evaluation.JudgeValue[bool]:
+            return caller.parse(
+                stage,
+                request.prompt_input(),
+                partial(evaluation.parse_unknown_judgement, check=request.check),
+                prompt_name=request.prompt_name,
+            )
+
+        return judge
+
     def stage_judges(stage: str) -> tuple[evaluation.Judge, evaluation.SummaryJudge]:
         def fact(question: str, expected: Sequence[str], answer: str) -> evaluation.JudgeValue[bool]:
             return caller.parse(
@@ -295,7 +309,14 @@ def build_judge(
         fact, summary = stage_judges(JUDGE_EXTERNAL_STAGE)
         backup_fact, backup_summary = stage_judges(JUDGE_BACKUP_STAGE)
         return evaluation.Judges(
-            fact, backup_fact, "external", summary, backup_summary, lane_count=caller.lane_count
+            fact,
+            backup_fact,
+            "external",
+            summary,
+            backup_summary,
+            lane_count=caller.lane_count,
+            unknown_primary=unknown_judge(JUDGE_EXTERNAL_STAGE),
+            unknown_backup=unknown_judge(JUDGE_BACKUP_STAGE),
         )
     # 요약 문항은 평소에도 외부 채점이다(로컬 gemma는 요약 판정이 거의 일괄 참이었다, 2026-11-19).
     # 호출은 요약 문항이 있을 때만 일어난다.
@@ -308,6 +329,7 @@ def build_judge(
         summary_backup=backup_summary,
         summary_mode="external",
         lane_count=caller.lane_count,
+        unknown_primary=unknown_judge(JUDGE_STAGE),
     )
 
 
