@@ -16,6 +16,7 @@ from typing import Any, cast
 from mailmgr.core.config.models import MAX_LANES
 from mailmgr.core.config.start_date import in_range
 from mailmgr.core.events import MAIL_INTERPRETED, THREAD_INTERPRETED, publish
+from mailmgr.core.file_skip import EMPTY_SKIP, SkipRule
 from mailmgr.core.jobs import (
     STOP_GRACE_SECONDS,
     BatchContext,
@@ -110,14 +111,19 @@ class _Closing:
 
 
 def pending_work(
-    conn: sqlite3.Connection, state: MailState, owners: Collection[str] = (), cutoff: str | None = None
+    conn: sqlite3.Connection,
+    state: MailState,
+    owners: Collection[str] = (),
+    cutoff: str | None = None,
+    *,
+    skipped: Collection[str] = (),
 ) -> list[ThreadWork]:
     """해석할 스레드 묶음.
 
     `cutoff`(가져오기 시작일 경계)가 있으면 기간 밖 메일과 그런 메일뿐인 스레드는 뺀다.
     """
-    pending = set(pending_mails(conn, state))
-    cards = set(pending_threads(conn, state, owners, include_details=True))
+    pending = set(pending_mails(conn, state, skipped=skipped))
+    cards = set(pending_threads(conn, state, owners, include_details=True, skipped=skipped))
     if cutoff is not None:
         recent_threads = {
             int(row[0])
@@ -162,6 +168,7 @@ def pending_mails(
     *,
     after: tuple[str, int] | None = None,
     limit: int | None = None,
+    skipped: Collection[str] = (),
 ) -> list[int]:
     """파일 대기도 포함한다. 같은 입력의 성공·실패는 다시 고르지 않는다."""
     result = []
@@ -177,15 +184,22 @@ def pending_mails(
         current = state(conn, mid)
         if current not in ELIGIBLE:
             continue
-        if _mail_pending(conn, mid, str(current), row["input_hash"]):
+        if _mail_pending(conn, mid, str(current), row["input_hash"], skipped=skipped):
             result.append(mid)
             if limit is not None and len(result) >= limit:
                 break
     return result
 
 
-def _mail_pending(conn: sqlite3.Connection, mid: int, current: str, saved_hash: str | None) -> bool:
-    value = mail_input(conn, mid, current) if saved_hash else None
+def _mail_pending(
+    conn: sqlite3.Connection,
+    mid: int,
+    current: str,
+    saved_hash: str | None,
+    *,
+    skipped: Collection[str] = (),
+) -> bool:
+    value = mail_input(conn, mid, current, skipped=skipped) if saved_hash else None
     summary_pending = any(
         conn.execute(
             "SELECT 1 FROM image_text t LEFT JOIN image_summary s USING(blob_hash)"
@@ -193,6 +207,7 @@ def _mail_pending(conn: sqlite3.Connection, mid: int, current: str, saved_hash: 
             (ref.blob_hash,),
         ).fetchone()
         for ref in mail_files(conn, mid, "")
+        if ref.blob_hash not in skipped
     )
     return value is None or saved_hash != value.input_hash or summary_pending
 
@@ -218,9 +233,12 @@ class RecentJob:
         owners: Owners = no_owners,
         parallel: Callable[[], int] | None = None,
         cutoff: Callable[[], str | None] = lambda: None,
+        skip: SkipRule = EMPTY_SKIP,
     ) -> None:
         # 가져오기 시작일 경계(UTC). 기간 밖 메일은 해석하지 않는다(초기 구축 설계 "가져오기 시작일").
         self.cutoff = cutoff
+        self.skip = skip
+        self._skipped: frozenset[str] | None = None
         # 파일·메일 해석의 LLM 호출·GPU 자리 대기는 쓰기 트랜잭션 밖에서 한다(OutsideWork).
         self.outside = OutsideWork(stop_grace)
         self.files = FilesJob(
@@ -231,6 +249,7 @@ class RecentJob:
             acquire=acquire,
             acquire_model=acquire_model,
             outside=self.outside,
+            skip=skip,
         )
         self.mails = MailsJob(
             root,
@@ -240,6 +259,7 @@ class RecentJob:
             acquire=acquire,
             acquire_model=acquire_model,
             outside=self.outside,
+            skip=skip,
         )
         self.window, self.clock, self.timer = window or InterpretationWindow(), clock, timer
         self._ignore_window = False  # 지금 AI 정리: 이번 잡은 시간대를 열린 것으로 본다
@@ -270,6 +290,9 @@ class RecentJob:
         self._release_models()
         self._unload_writes.calls.clear()
         self._pending = self._closing = None
+        self._skipped = None
+        self.files.finish()
+        self.mails.finish()
         self.outside.clear()
         # 일시정지·실패로 끝날 때 칸에서 도는 호출은 멈춤 신호를 받아 유예 시간 안에 버려진다.
         self._stopped.set()
@@ -280,8 +303,15 @@ class RecentJob:
         self._pool, self._stopped = None, threading.Event()
         self._items, self._running, self._queue, self._tried = {}, {}, [], (-1, set())
 
+    def _skipped_hashes(self, conn: sqlite3.Connection) -> frozenset[str]:
+        if self._skipped is None:
+            self._skipped = self.skip.skipped_hashes(conn)
+        return self._skipped
+
     def _input(self, conn: sqlite3.Connection, mid: int) -> MailInput | None:
-        return mail_input(conn, mid, str(self.mails.mail_state(conn, mid)))
+        return mail_input(
+            conn, mid, str(self.mails.mail_state(conn, mid)), skipped=self._skipped_hashes(conn)
+        )
 
     def _open(self, key: object) -> bool:
         # 다시 도는 시도도 처음 시도의 시간대 판단을 쓴다. 밖에서 모델을 부르는 동안 시간대가 끝나도
@@ -510,8 +540,9 @@ class RecentJob:
         ]
         if files:
             return files
+        skipped = self._skipped_hashes(conn)
         if work.key > 0:
-            value = thread_input(conn, work.key, self.mails.mail_state, owners)
+            value = thread_input(conn, work.key, self.mails.mail_state, owners, skipped=skipped)
             if value is not None:
                 if is_pending(conn, value):
                     if ("card", work.key) not in tried:
@@ -527,7 +558,9 @@ class RecentJob:
                 "SELECT input_hash FROM mail_interpretation WHERE mail_id=?", (mid,)
             ).fetchone()
             state = str(self.mails.mail_state(conn, mid))
-            if ("mail", mid) in tried or not _mail_pending(conn, mid, state, saved[0] if saved else None):
+            if ("mail", mid) in tried or not _mail_pending(
+                conn, mid, state, saved[0] if saved else None, skipped=skipped
+            ):
                 continue
             mails.append((("mail", mid), partial(self._do_mail, ctx, mid, writer, counts)))
         return mails
@@ -586,7 +619,14 @@ class RecentJob:
         def card_input(tid: int) -> ThreadInput | None:
             return self.outside.remember(
                 ("card_input", tid),
-                partial(thread_input, ctx.conn, tid, self.mails.mail_state, self.owners(ctx.conn)),
+                partial(
+                    thread_input,
+                    ctx.conn,
+                    tid,
+                    self.mails.mail_state,
+                    self.owners(ctx.conn),
+                    skipped=self._skipped_hashes(ctx.conn),
+                ),
             )
 
         def result(*, partial: bool = False) -> BatchResult:
@@ -746,9 +786,12 @@ class RecentJob:
     def _load_pending(self, conn: sqlite3.Connection, cursor: Any | None) -> list[ThreadWork]:
         """저장한 위치 뒤의 해석 대상. 모든 메일·스레드의 입력을 조립하므로 작업마다 한 번만 부른다."""
         after = (cursor or {}).get("after_thread")  # 옛 메일 커서는 스레드 순서에 쓸 수 없다.
+        skipped = self._skipped_hashes(conn)
         return [
             w
-            for w in pending_work(conn, self.mails.mail_state, self.owners(conn), self.cutoff())
+            for w in pending_work(
+                conn, self.mails.mail_state, self.owners(conn), self.cutoff(), skipped=skipped
+            )
             if after is None or (w.stamp, abs(w.key)) < (after[0], abs(after[1]))
         ]
 
@@ -763,7 +806,10 @@ class RecentJob:
     def _plan_closing(self, conn: sqlite3.Connection, closing: _Closing) -> None:
         state = self.mails.mail_state
         closing.remaining = sum(
-            len(w.mail_ids) for w in pending_work(conn, state, self.owners(conn), self.cutoff())
+            len(w.mail_ids)
+            for w in pending_work(
+                conn, state, self.owners(conn), self.cutoff(), skipped=self._skipped_hashes(conn)
+            )
         )
         writer = InterpretationWriter(conn, self.mails.root, state)
         closing.missing_mails = [

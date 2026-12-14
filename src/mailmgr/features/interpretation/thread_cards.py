@@ -16,6 +16,7 @@ from typing import Any
 from langchain_core.messages import BaseMessage, HumanMessage
 
 from mailmgr.core.events import THREAD_INTERPRETED, publish
+from mailmgr.core.file_skip import EMPTY_SKIP, SkipRule
 from mailmgr.core.jobs import BatchContext, BatchResult, NeedsPreparation, OutsideWork
 from mailmgr.core.llm import LlmGateway, LlmResult, LlmUnavailable, load_stage
 from mailmgr.core.llm.runs import record_run_counts
@@ -83,7 +84,12 @@ def _when(iso: str) -> str:
 
 
 def thread_input(
-    conn: sqlite3.Connection, thread_id: int, state: MailState, owners: Collection[str]
+    conn: sqlite3.Connection,
+    thread_id: int,
+    state: MailState,
+    owners: Collection[str],
+    *,
+    skipped: Collection[str] = (),
 ) -> ThreadInput | None:
     thread = conn.execute("SELECT title FROM thread WHERE id=?", (thread_id,)).fetchone()
     if thread is None:
@@ -120,11 +126,14 @@ def thread_input(
         for ref in mail_files(conn, mid, text):
             if ref.kind == "image" and f"img:{ref.blob_hash}" not in text:
                 continue
+            is_skipped = ref.blob_hash in skipped
             if ref.kind == "image":
                 image = conn.execute(
                     "SELECT status FROM image WHERE blob_hash=?", (ref.blob_hash,)
                 ).fetchone()
                 if image is None:
+                    if is_skipped:
+                        continue
                     return None
                 got = conn.execute(
                     "SELECT t.status,t.description,s.status AS summary_status,s.summary"
@@ -132,6 +141,8 @@ def thread_input(
                     (ref.blob_hash,),
                 ).fetchone()
                 if got is None and image[0] != "unsupported":
+                    if is_skipped:
+                        continue
                     return None
                 description = (
                     (got["summary"] if got["summary_status"] == "done" else got["description"]) if got else ""
@@ -142,6 +153,8 @@ def thread_input(
                     (ref.blob_hash,),
                 ).fetchone()
                 if got is None:
+                    if is_skipped:
+                        continue
                     return None
                 description = got["description"]
             status = got["status"] if got else "failed"
@@ -156,6 +169,8 @@ def thread_input(
                     "description": description,
                 }
             )
+            if is_skipped:
+                continue
             version = conn.execute(
                 "SELECT v.ordinal,(SELECT COUNT(*) FROM doc_version WHERE family_id=v.family_id) AS total"
                 " FROM doc_version v WHERE v.blob_hash=?",
@@ -236,7 +251,12 @@ def pending_detail_hash(conn: sqlite3.Connection, thread_id: int) -> str | None:
 
 
 def pending_threads(
-    conn: sqlite3.Connection, state: MailState, owners: Collection[str], *, include_details: bool = False
+    conn: sqlite3.Connection,
+    state: MailState,
+    owners: Collection[str],
+    *,
+    include_details: bool = False,
+    skipped: Collection[str] = (),
 ) -> list[int]:
     issue_cards = {int(r[0]) for r in conn.execute("SELECT thread_id FROM thread_card WHERE format>=2")}
     details = (
@@ -254,7 +274,7 @@ def pending_threads(
         tid = int(row[0])
         if tid in issue_cards:
             continue
-        value = thread_input(conn, tid, state, owners)
+        value = thread_input(conn, tid, state, owners, skipped=skipped)
         if value is None:
             # 파일 해석 전에도 스레드를 골라야 복원 구성원의 파일까지 먼저 처리할 수 있다.
             if any(
@@ -536,16 +556,25 @@ class ThreadCardsJob:
         batch_size: int = 1,
         acquire: Callable[[], None] | None = None,
         acquire_model: Callable[[str], None] | None = None,
+        skip: SkipRule = EMPTY_SKIP,
     ) -> None:
         self.root, self.mail_state, self.owners = root, mail_state, owners
         self.maker = CardMaker(gateway, acquire=acquire, acquire_model=acquire_model)
         self.outside = self.maker.outside
         self.release, self.batch_size = release, batch_size
+        self.skip = skip
+        self._skipped: frozenset[str] | None = None
         self._pending: list[int] | None = None
 
     def finish(self) -> None:
         self._pending = None
+        self._skipped = None
         self.outside.clear()
+
+    def _skipped_hashes(self, conn: sqlite3.Connection) -> frozenset[str]:
+        if self._skipped is None:
+            self._skipped = self.skip.skipped_hashes(conn)
+        return self._skipped
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         with self.outside.attempt():
@@ -568,16 +597,26 @@ class ThreadCardsJob:
                     )
                 ]
                 if retry
-                else pending_threads(ctx.conn, self.mail_state, self.owners(ctx.conn))
+                else pending_threads(
+                    ctx.conn, self.mail_state, self.owners(ctx.conn), skipped=self._skipped_hashes(ctx.conn)
+                )
             )
             self._pending = [tid for tid in candidates if tid not in seen]
         items = self._pending[: self.batch_size]
         preparing = False
+        skipped = self._skipped_hashes(ctx.conn)
         try:
             for tid in items:
                 value = self.outside.remember(
                     ("card_input", tid),
-                    partial(thread_input, ctx.conn, tid, self.mail_state, self.owners(ctx.conn)),
+                    partial(
+                        thread_input,
+                        ctx.conn,
+                        tid,
+                        self.mail_state,
+                        self.owners(ctx.conn),
+                        skipped=skipped,
+                    ),
                 )
                 if value is None or (self.maker.gateway is None and rule_card(value.members) is None):
                     continue

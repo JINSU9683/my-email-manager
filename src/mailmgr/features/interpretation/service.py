@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -16,6 +16,7 @@ from typing import Any
 from langchain_core.messages import BaseMessage, HumanMessage
 
 from mailmgr.core.events import MAIL_INTERPRETED, publish
+from mailmgr.core.file_skip import EMPTY_SKIP, SkipRule
 from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, NeedsPreparation, OutsideWork
 from mailmgr.core.llm import LlmGateway, LlmResult, LlmUnavailable
 from mailmgr.core.llm.gateway import NO_LIMIT, InvalidResponse
@@ -233,6 +234,7 @@ class FilesJob(_OutsideCalls):
         acquire_model: Callable[[str], None] | None = None,
         outside: OutsideWork | None = None,
         stop_grace: float = STOP_GRACE_SECONDS,
+        skip: SkipRule = EMPTY_SKIP,
     ) -> None:
         self.blobs, self.mail_state, self.gateway = blobs, mail_state, gateway
         self.release, self.batch_size = release, batch_size
@@ -240,21 +242,30 @@ class FilesJob(_OutsideCalls):
         self.acquire = acquire
         self.acquire_model = acquire_model
         self.outside = outside or OutsideWork(stop_grace)
+        self.skip = skip
+        self._skipped: frozenset[str] | None = None
 
     def finish(self) -> None:
+        self._skipped = None
         self.outside.clear()
+
+    def _skipped_hashes(self, conn: sqlite3.Connection) -> frozenset[str]:
+        if self._skipped is None:
+            self._skipped = self.skip.skipped_hashes(conn)
+        return self._skipped
 
     def pending(
         self, conn: sqlite3.Connection, limit: int, mail_ids: Sequence[int] | None = None
     ) -> list[tuple[str, str]]:
         if self.gateway is None:
             return []
+        skipped = self._skipped_hashes(conn)
         refs = (
             [ref for mid in mail_ids for ref in mail_files(conn, mid, "")] if mail_ids is not None else None
         )
         eligible = (
             {ref.blob_hash for ref in refs} if refs is not None else eligible_hashes(conn, self.mail_state)
-        )
+        ) - skipped
         result: list[tuple[str, str]] = []
         for r in conn.execute(
             "SELECT i.blob_hash FROM image i LEFT JOIN image_text t ON t.blob_hash = i.blob_hash"
@@ -280,7 +291,7 @@ class FilesJob(_OutsideCalls):
                 for ref in mail_files(conn, int(r[0]), "")
                 if ref.kind == "attachment"
             }
-        )
+        ) - skipped
         scans: list[tuple[str, str]] = []
         descriptions: list[tuple[str, str]] = []
         for h in sorted(attachments):
@@ -349,7 +360,7 @@ class FilesJob(_OutsideCalls):
 
         seen = list(cursor or []) if ctx.params.get("retry_failed") else []
         if ctx.params.get("retry_failed"):
-            eligible = eligible_hashes(ctx.conn, self.mail_state)
+            eligible = eligible_hashes(ctx.conn, self.mail_state) - self._skipped_hashes(ctx.conn)
             items = [
                 (kind, str(r[0]))
                 for kind, table in (
@@ -663,7 +674,13 @@ class MailInput:
         return summary_rule(self.body, self.state, self.reply is not None)
 
 
-def mail_input(conn: sqlite3.Connection, mid: int, state: str) -> MailInput | None:
+def mail_input(
+    conn: sqlite3.Connection,
+    mid: int,
+    state: str,
+    *,
+    skipped: Collection[str] = (),
+) -> MailInput | None:
     mail = conn.execute("SELECT * FROM mail WHERE id = ? AND is_restored = 0", (mid,)).fetchone()
     body = conn.execute("SELECT * FROM mail_body WHERE mail_id = ?", (mid,)).fetchone()
     if mail is None or body is None:
@@ -672,15 +689,26 @@ def mail_input(conn: sqlite3.Connection, mid: int, state: str) -> MailInput | No
     # 원본 이미지 표시는 요약 본문 길이·짧은 메일의 body 결과에 포함하지 않는다.
     refs = mail_files(conn, mid, text)
     text = _strip_images(text)
-    readings: list[dict[str, Any]] = []
+    fp_files: list[FileRef] = []
+    fp_readings: list[dict[str, Any]] = []
+    active_files: list[FileRef] = []
+    active_readings: list[dict[str, Any]] = []
     for ref in refs:
+        is_skipped = ref.blob_hash in skipped
         image = conn.execute("SELECT * FROM image WHERE blob_hash = ?", (ref.blob_hash,)).fetchone()
         if ref.kind == "image":
             if image is None:
+                if is_skipped:
+                    continue
                 return None
             table = "image_text"
             if image["status"] == "unsupported":
-                readings.append({"status": "failed"})
+                reading: dict[str, Any] = {"status": "failed"}
+                fp_files.append(ref)
+                fp_readings.append(reading)
+                if not is_skipped:
+                    active_files.append(ref)
+                    active_readings.append(reading)
                 continue
         else:
             if (
@@ -689,6 +717,8 @@ def mail_input(conn: sqlite3.Connection, mid: int, state: str) -> MailInput | No
                     "SELECT 1 FROM attachment_text WHERE blob_hash = ?", (ref.blob_hash,)
                 ).fetchone()
             ):
+                if is_skipped:
+                    continue
                 return None
             table = "attachment_interpretation"
         sql = (
@@ -698,23 +728,30 @@ def mail_input(conn: sqlite3.Connection, mid: int, state: str) -> MailInput | No
         )
         got = conn.execute(sql, (ref.blob_hash,)).fetchone()
         if got is None:
+            if is_skipped:
+                continue
             return None
-        readings.append(
-            {key: dict(got)[key] for key in dict(got) if key not in {"created_at", "ai_run_id", "attempts"}}
-        )
+        reading = {
+            key: dict(got)[key] for key in dict(got) if key not in {"created_at", "ai_run_id", "attempts"}
+        }
+        fp_files.append(ref)
+        fp_readings.append(reading)
+        if not is_skipped:
+            active_files.append(ref)
+            active_readings.append(reading)
     reply = reply_context(conn, mid)
     subject = mail["subject"] or "(제목 없음)"
     payload: dict[str, Any] = {
         "state": state,
         "subject": subject,
         "body": text,
-        "files": [asdict(ref) for ref in refs],
-        "readings": readings,
+        "files": [asdict(ref) for ref in fp_files],
+        "readings": fp_readings,
     }
     if reply is not None:
         payload["reply"] = reply.payload()
     fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    return MailInput(mid, state, subject, text, refs, readings, fingerprint, reply)
+    return MailInput(mid, state, subject, text, active_files, active_readings, fingerprint, reply)
 
 
 class MailsJob(_OutsideCalls):
@@ -732,12 +769,15 @@ class MailsJob(_OutsideCalls):
         acquire_model: Callable[[str], None] | None = None,
         outside: OutsideWork | None = None,
         stop_grace: float = STOP_GRACE_SECONDS,
+        skip: SkipRule = EMPTY_SKIP,
     ) -> None:
         self.root, self.mail_state, self.gateway = root, mail_state, gateway
         self.release, self.batch_size = release, batch_size
         self.acquire = acquire
         self.acquire_model = acquire_model
         self.outside = outside or OutsideWork(stop_grace)
+        self.skip = skip
+        self._skipped: frozenset[str] | None = None
         self._after = 0
         self._started = False
 
@@ -745,7 +785,13 @@ class MailsJob(_OutsideCalls):
         # 멈춘 동안 앞 번호의 본문·등재 상태가 바뀔 수 있으므로 재개 때는 다시 비교한다.
         self._after = 0
         self._started = False
+        self._skipped = None
         self.outside.clear()
+
+    def _skipped_hashes(self, conn: sqlite3.Connection) -> frozenset[str]:
+        if self._skipped is None:
+            self._skipped = self.skip.skipped_hashes(conn)
+        return self._skipped
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         with self.outside.attempt():
@@ -769,7 +815,7 @@ class MailsJob(_OutsideCalls):
             state = self.mail_state(ctx.conn, mid)
             if state not in ELIGIBLE:
                 continue
-            value = mail_input(ctx.conn, mid, str(state))
+            value = mail_input(ctx.conn, mid, str(state), skipped=self._skipped_hashes(ctx.conn))
             if value is None:
                 continue
             old = ctx.conn.execute(

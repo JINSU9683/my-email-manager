@@ -131,12 +131,13 @@ def _build_stamp(
 
 
 def _backlog_key(config: ConfigStore) -> tuple[object, ...]:
-    """AI 정리 대기 수의 뜻을 정하는 설정(시작일·AI 정리 시간대·프로필 주소)."""
+    """AI 정리 대기 수의 뜻을 정하는 설정(시작일·AI 정리 시간대·프로필 주소·첨부 거르기)."""
     schedule = load_schedule(config)
     return (
         load_cutoff(config),
         (schedule.weekday.start, schedule.weekday.end, schedule.weekend.start, schedule.weekend.end),
         load_profile(config).addresses,
+        tuple(sorted(skip_rule(config).extensions)),
     )
 
 

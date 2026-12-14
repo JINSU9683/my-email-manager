@@ -368,6 +368,7 @@ def handlers(
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
             batch_size=1,
+            skip=skip_snapshot,
         ),
         MAILS: MailsJob(
             settings.data_dir / "okf",
@@ -377,6 +378,7 @@ def handlers(
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
             batch_size=1,
+            skip=skip_snapshot,
         ),
         CARDS: ThreadCardsJob(
             settings.data_dir / "okf",
@@ -386,6 +388,7 @@ def handlers(
             owners=lambda conn: owner_identity(conn, store.config).addresses,
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
+            skip=skip_snapshot,
         ),
         RECENT: RecentJob(
             store.blobs,
@@ -400,6 +403,7 @@ def handlers(
             owners=lambda conn: owner_identity(conn, store.config).addresses,
             parallel=lambda: load_parallel(store.config),
             cutoff=partial(load_cutoff, store.config),
+            skip=skip_snapshot,
         ),
         SIGNATURES: SignaturesJob(
             llm,
