@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import re
+import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict
@@ -22,6 +24,7 @@ from mailmgr.core.config.start_date import in_range, load_cutoff
 from mailmgr.core.file_skip import SKIP_MARKER, skip_rule
 from mailmgr.core.ports import MailFile, MailView
 from mailmgr.core.store import Store
+from mailmgr.features.attachments.service import MEMBER_STATUS_LABELS
 from mailmgr.features.viewer.cards import CardCursor, CardFilter, CardQueryPort, CardSort, CardState
 from mailmgr.features.viewer.mailbox import MailboxCursor, MailboxFilter, MailboxQueryPort
 from mailmgr.features.viewer.service import Viewer
@@ -317,11 +320,57 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
             item["outside"] = not in_range(stamps.get(int(item["id"])), cutoff)
         return value
 
+    def enrich_attachments(value: dict[str, Any]) -> dict[str, Any]:
+        """압축 여부·안 파일 수와 확장자 거르기 상태를 첨부 목록에 채운다."""
+        store = get_store()
+        rule = skip_rule(store.config)
+        atts = value.get("attachments") or []
+        hashes = list({str(a["blob_hash"]) for a in atts if a.get("blob_hash") and not a.get("inline")})
+        archives: dict[str, tuple[str, int]] = {}
+        with closing(store.reader()) as conn:
+            if hashes:
+                for row in conn.execute(
+                    "SELECT blob_hash, status, member_count FROM archive"
+                    " WHERE blob_hash IN (SELECT value FROM json_each(?))",
+                    (json.dumps(hashes),),
+                ):
+                    archives[str(row[0])] = (str(row[1]), int(row[2]))
+            for att in atts:
+                digest = att.get("blob_hash")
+                inline = bool(att.get("inline"))
+                info = archives.get(str(digest)) if digest and not inline else None
+                att["is_archive"] = info is not None
+                att["archive_status"] = info[0] if info is not None else None
+                att["archive_member_count"] = info[1] if info is not None else 0
+                att["skipped"] = bool(
+                    digest
+                    and not inline
+                    and (rule.hash_skipped(conn, str(digest)) or rule.name_skipped(att.get("filename")))
+                )
+        return value
+
+    def member_text_from_db(conn: sqlite3.Connection, member_hash: str) -> str:
+        row = conn.execute(
+            "SELECT text_md FROM attachment_text WHERE blob_hash=? AND status='done'",
+            (member_hash,),
+        ).fetchone()
+        if row and row[0]:
+            return str(row[0])
+        img = conn.execute(
+            "SELECT description, text_md FROM image_text WHERE blob_hash=? AND status='done'",
+            (member_hash,),
+        ).fetchone()
+        if img:
+            parts = [str(p) for p in (img[0], img[1]) if p]
+            if parts:
+                return "\n".join(parts)
+        return ""
+
     @router.get("/{mid}")
     def metadata(mid: int) -> dict[str, Any]:
         with session() as (viewer, _):
             value = viewer.metadata(mail(viewer, mid))
-        return mark_outside(value)
+        return enrich_attachments(mark_outside(value))
 
     @router.get("/{mid}/body")
     def body(mid: int, external: int | None = Query(None, ge=0, le=1)) -> HTMLResponse:
@@ -424,5 +473,100 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
                     if row and row[0]:
                         return PlainTextResponse(str(row[0]), headers=HEADERS)
             raise HTTPException(404, "첨부 텍스트 문서가 없습니다")
+
+    @router.get("/{mid}/attachments/{aid}/members")
+    def attachment_members(mid: int, aid: int) -> list[dict[str, Any]]:
+        with session() as (viewer, _):
+            value = mail(viewer, mid)
+            att = next((a for a in value.attachments if not a.inline and a.id == aid), None)
+            if att is None or not att.blob_hash:
+                raise HTTPException(404, "첨부를 찾을 수 없습니다")
+            archive_hash = att.blob_hash
+        store = get_store()
+        rule = skip_rule(store.config)
+        with closing(store.reader()) as conn:
+            rows = conn.execute(
+                "SELECT am.ordinal, am.path, am.size, am.status, am.member_hash,"
+                " EXISTS(SELECT 1 FROM attachment_text t WHERE t.blob_hash=am.member_hash"
+                "  AND t.status='done' AND t.text_md!='') AS has_doc,"
+                " EXISTS(SELECT 1 FROM image_text i WHERE i.blob_hash=am.member_hash"
+                "  AND i.status='done' AND (COALESCE(i.description,'')!='' OR COALESCE(i.text_md,'')!=''))"
+                "  AS has_img"
+                " FROM archive_member am WHERE am.archive_hash=? ORDER BY am.ordinal",
+                (archive_hash,),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            raw_status = str(row[3])
+            path = str(row[1])
+            is_skipped = raw_status in {"ok", "not_selected"} and rule.name_skipped(path)
+            status = "skipped" if is_skipped else raw_status
+            has_extracted = bool(row[5] or row[6])
+            has_text = (raw_status == "ok" and has_extracted) or (is_skipped and has_extracted)
+            result.append(
+                {
+                    "ordinal": int(row[0]),
+                    "path": path,
+                    "size": int(row[2]) if row[2] is not None else None,
+                    "status": status,
+                    "has_text": has_text,
+                }
+            )
+        return result
+
+    @router.get("/{mid}/attachments/{aid}/members/{ordinal}")
+    def attachment_member_download(mid: int, aid: int, ordinal: int) -> Response:
+        with session() as (viewer, _):
+            value = mail(viewer, mid)
+            att = next((a for a in value.attachments if not a.inline and a.id == aid), None)
+            if att is None or not att.blob_hash:
+                raise HTTPException(404, "첨부를 찾을 수 없습니다")
+            archive_hash = att.blob_hash
+        store = get_store()
+        with closing(store.reader()) as conn:
+            row = conn.execute(
+                "SELECT path, member_hash, status FROM archive_member WHERE archive_hash=? AND ordinal=?",
+                (archive_hash, ordinal),
+            ).fetchone()
+        if row is None or not row[1] or str(row[2]) in {"encrypted", "too_large", "failed", "nested"}:
+            raise HTTPException(404, "압축 안 파일을 찾을 수 없습니다")
+        try:
+            data = store.blobs.read(str(row[1]))
+        except OSError:
+            raise HTTPException(404, "압축 안 파일 원본이 없습니다") from None
+        leaf = str(row[0]).replace("\\", "/").rsplit("/", 1)[-1] or "file"
+        mime = mimetypes.guess_type(leaf)[0] or "application/octet-stream"
+        return file_response(MailFile(data=data, mime=mime, filename=leaf))
+
+    @router.get("/{mid}/attachments/{aid}/members/{ordinal}/text")
+    def attachment_member_text(mid: int, aid: int, ordinal: int) -> PlainTextResponse:
+        with session() as (viewer, _):
+            value = mail(viewer, mid)
+            att = next((a for a in value.attachments if not a.inline and a.id == aid), None)
+            if att is None or not att.blob_hash:
+                raise HTTPException(404, "첨부를 찾을 수 없습니다")
+            archive_hash = att.blob_hash
+        store = get_store()
+        rule = skip_rule(store.config)
+        with closing(store.reader()) as conn:
+            row = conn.execute(
+                "SELECT path, member_hash, status FROM archive_member WHERE archive_hash=? AND ordinal=?",
+                (archive_hash, ordinal),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "압축 안 파일을 찾을 수 없습니다")
+            path = str(row[0])
+            member_hash = str(row[1]) if row[1] else None
+            raw_status = str(row[2])
+            is_skipped = raw_status in {"ok", "not_selected"} and rule.name_skipped(path)
+            if is_skipped:
+                if member_hash and (text := member_text_from_db(conn, member_hash)):
+                    return PlainTextResponse(text, headers=HEADERS)
+                return PlainTextResponse(SKIP_MARKER, headers=HEADERS)
+            if raw_status != "ok":
+                return PlainTextResponse(MEMBER_STATUS_LABELS.get(raw_status, raw_status), headers=HEADERS)
+            if member_hash and (text := member_text_from_db(conn, member_hash)):
+                return PlainTextResponse(text, headers=HEADERS)
+        raise HTTPException(404, "첨부 텍스트 문서가 없습니다")
 
     return router

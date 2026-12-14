@@ -148,8 +148,10 @@ def viewer_services(
             if ref is None and arc_ref is None and image is None:
                 raise KeyError(cid)
             attachment_id = ref[0] if ref else (arc_ref[0] if arc_ref else None)
+        rule = skip_rule(store.config)
+        text = chunk_text(conn, cid, skip=rule) if rule.extensions else chunk_text(conn, cid)
         return {
-            "text": chunk_text(conn, cid, skip=skip_rule(store.config)),
+            "text": text,
             "part": row["part"],
             "attachment_id": attachment_id,
             "blob_hash": row["owner_key"] if row["owner_kind"] != "mail" else None,

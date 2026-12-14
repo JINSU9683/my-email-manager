@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-MAIL_DOCUMENT = re.compile(r"m-(\d+)(?:\.a([1-9]\d*))?\.md", re.ASCII)
+MAIL_DOCUMENT = re.compile(r"m-(\d+)(?:\.a([1-9]\d*)(?:\.z([1-9]\d*))?)?\.md", re.ASCII)
 THREAD_DOCUMENT = re.compile(r"t-(\d+)\.md", re.ASCII)
 
 
@@ -32,8 +32,8 @@ def thread_path(thread_id: int | None) -> str | None:
     return f"threads/t-{thread_id:06d}.md" if thread_id is not None else None
 
 
-def mail_document(path: str) -> tuple[int, int | None] | None:
-    """검증한 OKF 경로의 파일 이름에서 메일 번호와 첨부 순서를 읽는다."""
+def mail_document_parts(path: str) -> tuple[int, int | None, int | None] | None:
+    """검증한 OKF 경로의 파일 이름에서 메일 번호, 첨부 순서, 압축 안 순서를 읽는다."""
     relative = PurePosixPath(path)
     if not relative.parts or relative.parts[0].casefold() != "mails":
         return None
@@ -41,7 +41,17 @@ def mail_document(path: str) -> tuple[int, int | None] | None:
     if match is None:
         return None
     mid = int(match[1])
-    return (mid, int(match[2]) if match[2] else None) if 1 <= mid < 2**63 else None
+    if not 1 <= mid < 2**63:
+        return None
+    return (mid, int(match[2]) if match[2] else None, int(match[3]) if match[3] else None)
+
+
+def mail_document(path: str) -> tuple[int, int | None] | None:
+    """검증한 OKF 경로의 파일 이름에서 메일 번호와 첨부 순서를 읽는다."""
+    parts = mail_document_parts(path)
+    if parts is None:
+        return None
+    return parts[0], parts[1]
 
 
 def okf_link(path: str, target: str) -> str:

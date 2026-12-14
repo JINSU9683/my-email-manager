@@ -199,6 +199,7 @@ class OkfWriter:
         self.thread_card_exists = thread_card_exists
         self.skip = skip
         self._skipped: frozenset[str] | None = None
+        self._has_archive_table: bool | None = None
         self.blobs = BlobStore(root.parent / "blobs")
         self._mail_paths: dict[int, set[Path]] | None = None
         self._quoting: dict[int, set[int]] | None = None
@@ -314,6 +315,15 @@ class OkfWriter:
             extracted = self.blob_text(self.conn, a["blob_hash"]) if a["blob_hash"] else None
             if extracted and extracted.status == "done" and extracted.text_md:
                 attachment_texts.append(f"m-{mail_id:06d}.a{n}.md")
+            if a["blob_hash"]:
+                for m_row in self._archive_members(a["blob_hash"]):
+                    if m_row["status"] != "ok" or not m_row["member_hash"]:
+                        continue
+                    if self.skip.name_skipped(m_row["path"]) or m_row["member_hash"] in skipped:
+                        continue
+                    mc = self.blob_text(self.conn, m_row["member_hash"])
+                    if mc and mc.status == "done" and mc.text_md:
+                        attachment_texts.append(f"m-{mail_id:06d}.a{n}.z{int(m_row['ordinal']) + 1}.md")
         interpretation = (
             f"../../ai/mails/{_month(m)}/m-{mail_id:06d}.md"
             if self.interpretation_exists(self.conn, mail_id)
@@ -392,6 +402,20 @@ class OkfWriter:
             self._skipped = self.skip.skipped_hashes(self.conn)
         return self._skipped
 
+    def _archive_members(self, archive_hash: str) -> list[sqlite3.Row]:
+        if self._has_archive_table is None:
+            row = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_member'"
+            ).fetchone()
+            self._has_archive_table = row is not None
+        if not self._has_archive_table:
+            return []
+        return self.conn.execute(
+            "SELECT ordinal, path, size, status, member_hash FROM archive_member"
+            " WHERE archive_hash = ? ORDER BY ordinal",
+            (archive_hash,),
+        ).fetchall()
+
     def _attachment(
         self, mail_id: int, n: int, a: sqlite3.Row, rel: str, mail_title: str, written: set[Path]
     ) -> list[str]:
@@ -469,6 +493,51 @@ class OkfWriter:
         }
         if link and image:
             body = [f"  ![{name}]({link})", ""]
+        if a["blob_hash"]:
+            skipped = self._skipped_hashes()
+            member_lines: list[str] = []
+            for m_row in self._archive_members(a["blob_hash"]):
+                if m_row["status"] != "ok" or not m_row["member_hash"]:
+                    continue
+                if self.skip.name_skipped(m_row["path"]) or m_row["member_hash"] in skipped:
+                    continue
+                mc = self.blob_text(self.conn, m_row["member_hash"])
+                if not (mc and mc.status == "done" and mc.text_md):
+                    continue
+                z_idx = int(m_row["ordinal"]) + 1
+                z_rel = rel[:-3] + f".a{n}.z{z_idx}.md"
+                m_path = str(m_row["path"])
+                m_leaf = m_path.replace("\\", "/").rsplit("/", 1)[-1] or m_path
+                m_title = label(f"{a['filename'] or '(unnamed)'}/{m_path}")
+                m_orig = expose(self.root, self.blobs, m_row["member_hash"], m_leaf, None)
+                m_link = f"../../{m_orig}" if m_orig else None
+                z_out = [
+                    "---",
+                    "type: AttachmentText",
+                    "layer: normalized",
+                    f"title: {_q(m_title)}",
+                    f"description: {_q(f'메일 「{mail_title}」의 압축 안 파일 텍스트, {len(mc.text_md)}자')}",
+                    f"mail: {_q(f'm-{mail_id:06d}.md')}",
+                    f"file: {_q(m_link)}",
+                    f"extractor: {_q(mc.extractor)}",
+                    "format_version: 2",
+                    "---",
+                    "",
+                    f"# {m_title}",
+                    "",
+                    f"[메일로 돌아가기](m-{mail_id:06d}.md)"
+                    + (f" · [원본 파일]({m_link})" if m_link else ""),
+                    "",
+                    _demote(_clean_md(mc.text_md)),
+                    "",
+                ]
+                self._write_document(self.root / z_rel, "\n".join(z_out))
+                written.add(self.root / z_rel)
+                member_lines.append(
+                    f"  - {label(m_path)} ({_size(m_row['size'])}) — [추출 텍스트]({Path(z_rel).name})"
+                )
+            if member_lines:
+                body = [*body, *member_lines, ""]
         return [head, "", *body]
 
     def _body(self, text: str, known_images: set[str], mail_id: int) -> str:

@@ -25,7 +25,18 @@ from mailmgr.core.markdown.documents import label
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
 from mailmgr.core.store.quote_links import MAIL_STAMP, restored_carried_since
-from mailmgr.features.attachments.qa_read import doc_versions, extracted_text, image_info
+from mailmgr.features.attachments.qa_read import (
+    QA_MEMBER_STATUS_LABELS,
+    archive_member_hashes,
+    archive_member_matches,
+    archive_member_status,
+    archive_members_for_mail,
+    archive_members_named,
+    doc_versions,
+    extracted_text,
+    image_info,
+    mails_with_archive_member,
+)
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.merge import representative, representative_mail
 from mailmgr.features.ingestion.okf import listed_attachments, mail_document_path
@@ -59,7 +70,7 @@ from mailmgr.features.qa.domain.okf import (
     MAIL_DOCUMENT,
     THREAD_DOCUMENT,
     OkfName,
-    mail_document,
+    mail_document_parts,
     okf_link,
     safe_okf_path,
     thread_path,
@@ -411,10 +422,29 @@ class QaReader:
         self, name: str, *, newest_first: bool = False, limit: int = 20
     ) -> AttachmentMatches:
         """① 부분 일치, ② 없으면 이름 색인 키워드, ③ 그래도 없으면 비슷한 이름 5개(의미 검색 준비 때만)."""
+
+        def merge(
+            first: tuple[dict[int, list[str]], dict[str, str]],
+            second: tuple[dict[int, list[str]], dict[str, str]],
+        ) -> tuple[dict[int, list[str]], dict[str, str]]:
+            matches: dict[int, list[str]] = {mid: list(names) for mid, names in first[0].items()}
+            for mid, names in second[0].items():
+                bucket = matches.setdefault(mid, [])
+                for item in names:
+                    if item not in bucket:
+                        bucket.append(item)
+            hashes = dict(first[1])
+            for digest, label_name in second[1].items():
+                hashes.setdefault(digest, label_name)
+            return matches, hashes
+
         tiers: list[tuple[str, Callable[[], tuple[dict[int, list[str]], dict[str, str]]]]] = [
             (
                 "substring",
-                lambda: (attachment_matches(self.conn, name), attachment_hashes_matching(self.conn, name)),
+                lambda: merge(
+                    (attachment_matches(self.conn, name), attachment_hashes_matching(self.conn, name)),
+                    archive_member_matches(self.conn, name),
+                ),
             )
         ]
         if self.filenames is not None:
@@ -435,9 +465,16 @@ class QaReader:
 
     def _first_file_mail(self, digest: str) -> MailRow | None:
         candidates = []
+        seen_mids: set[int] = set()
         for mid in mails_with_blob(self.conn, digest):
             if not any(h == digest for h, _ in attachment_hashes(self.conn, mid)):
                 continue
+            seen_mids.add(mid)
+            candidates.extend(self._select("m.id=?", (mid,)))
+        for mid in mails_with_archive_member(self.conn, digest):
+            if mid in seen_mids:
+                continue
+            seen_mids.add(mid)
             candidates.extend(self._select("m.id=?", (mid,)))
         if not candidates:
             return None
@@ -454,7 +491,10 @@ class QaReader:
             name = next(
                 (
                     name
-                    for digest, name in attachment_hashes(self.conn, first[0].mail_id)
+                    for digest, name in (
+                        *attachment_hashes(self.conn, first[0].mail_id),
+                        *archive_member_hashes(self.conn, first[0].mail_id),
+                    )
                     if digest == version["blob_hash"]
                 ),
                 "",
@@ -478,7 +518,10 @@ class QaReader:
         grouped: dict[str, list[MailRow]] = {}
         names: dict[str, str] = {}
         for row, _ in found:
-            for digest, name in attachment_hashes(self.conn, row.mail_id):
+            for digest, name in (
+                *attachment_hashes(self.conn, row.mail_id),
+                *archive_member_hashes(self.conn, row.mail_id),
+            ):
                 if digest in hashes:
                     mails = grouped.setdefault(digest, [])
                     if row not in mails:
@@ -514,6 +557,17 @@ class QaReader:
             for digest, name in attachment_hashes(self.conn, mid)
             if filename_key(name) in wanted
         }
+        if wanted:
+            am_matches, am_hashes = archive_members_named(
+                self.conn, lambda filename: filename_key(filename) in wanted
+            )
+            for mid, names in am_matches.items():
+                bucket = matches.setdefault(mid, [])
+                for item in names:
+                    if item not in bucket:
+                        bucket.append(item)
+            for digest, label_name in am_hashes.items():
+                hashes.setdefault(digest, label_name)
         return matches, hashes
 
     def mention_domains(
@@ -789,6 +843,45 @@ class QaReader:
                     description or None,
                 )
             )
+        for row in archive_members_for_mail(self.conn, mid):
+            aid = int(row["attachment_id"])
+            archive_hash = str(row["archive_hash"])
+            ordinal = int(row["ordinal"])
+            path = str(row["path"])
+            display = str(row["display_path"])
+            member_hash = row["member_hash"]
+            status = str(row["status"])
+            if status in {"ok", "not_selected"} and rule.name_skipped(path):
+                result.append(
+                    FileRef(f"archive:{archive_hash}:{ordinal}", aid, display, "attachment", True, None)
+                )
+                continue
+            if status != "ok" or not member_hash:
+                result.append(
+                    FileRef(f"archive:{archive_hash}:{ordinal}", aid, display, "attachment", True, None)
+                )
+                continue
+            registered_image, decorative = image_info(self.conn, str(member_hash))
+            if decorative:
+                continue
+            description, interpreted = file_interpretation(
+                self.conn, str(member_hash), image=registered_image
+            )
+            text = (
+                interpreted
+                if registered_image
+                else extracted_text(self.conn, str(member_hash), rule) or interpreted
+            )
+            result.append(
+                FileRef(
+                    str(member_hash),
+                    aid,
+                    display,
+                    "image" if registered_image else "attachment",
+                    bool(text or description),
+                    description or None,
+                )
+            )
         return tuple(result)
 
     def mail_text(self, mail_id: int) -> MailText | None:
@@ -815,6 +908,17 @@ class QaReader:
         if ref is None:
             return None
         rule = self._skip()
+        if blob_hash.startswith("archive:"):
+            parts = blob_hash.split(":", 2)
+            if len(parts) != 3:
+                return None
+            row = archive_member_status(self.conn, parts[1], int(parts[2]))
+            if row is None:
+                return None
+            status = str(row["status"])
+            if status in {"ok", "not_selected"} and rule.name_skipped(str(row["path"])):
+                return SKIP_MARKER
+            return QA_MEMBER_STATUS_LABELS.get(status, status)
         if rule.hash_skipped(self.conn, blob_hash):
             return SKIP_MARKER
         image = ref.kind == "image"
@@ -875,9 +979,17 @@ class QaReader:
             return None
         path = self._mail_document_path(rows[0])
         if blob_hash is not None:
-            for number, item in enumerate(listed_attachments(self.conn, mail_id), 1):
+            listed = listed_attachments(self.conn, mail_id)
+            for number, item in enumerate(listed, 1):
                 if item["blob_hash"] == blob_hash:
                     file = f"{path[:-3]}.a{number}.md"
+                    if self._okf_file(file) is not None:
+                        return file
+            by_aid = {int(item["id"]): number for number, item in enumerate(listed, 1)}
+            for member in archive_members_for_mail(self.conn, mail_id):
+                att_num = by_aid.get(int(member["attachment_id"]))
+                if member["member_hash"] == blob_hash and att_num is not None:
+                    file = f"{path[:-3]}.a{att_num}.z{int(member['ordinal']) + 1}.md"
                     if self._okf_file(file) is not None:
                         return file
         return path
@@ -941,16 +1053,20 @@ class QaReader:
 
     def okf_source(self, path: str) -> tuple[int, str | None] | None:
         safe = safe_okf_path(path)
-        document = mail_document(safe) if safe is not None else None
+        document = mail_document_parts(safe) if safe is not None else None
         if document is None:
             return None
-        mid, number = document
+        mid, number, z_number = document
         canonical = self.okf_mail_path(mid)
         if canonical is None:
             return None
         if number is None:
             return mid, None
-        relative = f"{canonical[:-3]}.a{number}.md"
+        relative = (
+            f"{canonical[:-3]}.a{number}.z{z_number}.md"
+            if z_number is not None
+            else f"{canonical[:-3]}.a{number}.md"
+        )
         file = self._okf_file(relative)
         if file is None:
             return None
@@ -962,10 +1078,21 @@ class QaReader:
         if isinstance(file_link, str):
             stored = PurePosixPath(file_link).stem
             if re.fullmatch(r"[a-f0-9]{64}", stored):
+                if z_number is not None:
+                    return (
+                        (mid, stored)
+                        if any(h == stored for h, _ in archive_member_hashes(self.conn, mid))
+                        else None
+                    )
                 return (mid, stored) if any(a["blob_hash"] == stored for a in attachments) else None
         if number > len(attachments):
             return None
         item = attachments[number - 1]
+        if z_number is not None:
+            if not item["blob_hash"]:
+                return None
+            row = archive_member_status(self.conn, str(item["blob_hash"]), z_number - 1)
+            return (mid, str(row["member_hash"])) if row and row["member_hash"] else None
         if not item["blob_hash"] or label(item["filename"] or "(unnamed)") != info.get("title"):
             return None
         return mid, item["blob_hash"]

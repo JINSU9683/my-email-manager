@@ -12,7 +12,7 @@ from mailmgr.features.qa.domain.vshell import Entry, Line, ShellError, path_matc
 from mailmgr.features.qa.ports import Candidate, FileRef, MailRow, MailText, QaReadPort
 from mailmgr.features.qa.report import header_line, mail_header_fields
 
-_MAIL_FILE = re.compile(r"m-(\d+)(\.[ai][1-9]\d*)?\.md", re.ASCII)
+_MAIL_FILE = re.compile(r"m-(\d+)(\.[ai][1-9]\d*(?:\.z[1-9]\d*)?)?\.md", re.ASCII)
 _MONTH = re.compile(r"\d{4}-\d{2}", re.ASCII)
 _MAX_REPLIES = 10
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
@@ -223,7 +223,7 @@ class MailShellTree:
         if asset is not None:
             _, ref = asset
             text = self.port.file_text(mid, ref.blob_hash) or ""
-            if describe and ref.kind == "attachment":
+            if describe and ref.kind == "attachment" and not ref.blob_hash.startswith("archive:"):
                 self.opened_files[ref.blob_hash] = None
             return [
                 Line(line, entry.path, n, entry.path, mail_id=mid)
@@ -232,7 +232,7 @@ class MailShellTree:
         path = entry.target or entry.path
         if describe:
             for ref in mail.files:
-                if ref.kind == "attachment":
+                if ref.kind == "attachment" and not ref.blob_hash.startswith("archive:"):
                     self.opened_files[ref.blob_hash] = None
         header = self._header(mail)
         # 메일 머리(제목·보낸 사람·받는 사람·있으면 숨은 참조·날짜)만 인용할 수 있다.
