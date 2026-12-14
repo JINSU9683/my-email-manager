@@ -264,7 +264,7 @@ def test_progress_streams_do_not_read_on_the_event_loop(
             {"status": "done", "events": [{"seq": 1, "type": "stage"}, {"seq": 2, "type": "end"}]},
         ]
     )
-    monkeypatch.setattr(QaRunner, method, reads.watch(lambda self, _id: next(states), "실행 상태"))
+    monkeypatch.setattr(QaRunner, method, reads.watch(lambda self, _id, after=0: next(states), "실행 상태"))
     response = client.get(path)
     assert response.status_code == 200, response.text
     assert [line for line in response.text.splitlines() if line.startswith("id:")] == ["id: 1", "id: 2"]

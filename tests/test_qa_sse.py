@@ -18,7 +18,7 @@ class Request:
 
 
 def endpoint(turn):
-    runner = SimpleNamespace(status=lambda _: turn)
+    runner = SimpleNamespace(status=lambda _, after=0: turn)
     router = qa_api.make_router(lambda: None, lambda: runner)
     return next(r.endpoint for r in router.routes if r.path.endswith("/events"))
 

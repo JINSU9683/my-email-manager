@@ -71,6 +71,20 @@ def api(tmp_path, monkeypatch):
         if state.activity_ids:
             kwargs["deps"].observe_activity_mails(state.activity_ids)
             kwargs["event"](dict(type="subagent_text", parent_id="explore", text="subagent_private"))
+        if getattr(state, "fragments", None):
+            # 긴 턴: 끝난 호출의 조각이 화면이 커서를 잡은 뒤 상한에 닿아 합쳐진다(2026-12-14).
+            emit = kwargs["event"]
+            emit(dict(type="model_start", stage="qa_main", call=1))
+            half = len(state.fragments) // 2
+            for text in state.fragments[:half]:
+                emit(dict(type="thinking_delta", call=1, attempt=1, text=text))
+            state.mid.set()
+            assert state.go.wait(10)
+            for text in state.fragments[half:]:
+                emit(dict(type="thinking_delta", call=1, attempt=1, text=text))
+            emit(dict(type="model_end", stage="qa_main", call=1, status="done"))
+            for _ in range(state.filler):
+                emit(dict(type="subagent_text", text="채움"))
         if state.draft_text:
             kwargs["event"](dict(type="draft_delta", attempt=1, text=state.draft_text))
             kwargs["event"](dict(type="draft", attempt=1, text=state.draft_text, outcome="coverage"))
@@ -730,6 +744,45 @@ def test_rename_and_events_poll_sse(api):
         assert client.get(f"/api/qa/turns/{tid}/events?after={done['events'][-1]['seq']}").text == ""
 
 
+@pytest.mark.parametrize("merge", ["finished", "live"])
+def test_reconnect_after_fragments_merge_neither_drops_nor_duplicates(api, merge):
+    # finished: 호출이 끝난 뒤 다른 사건으로 상한을 넘긴다. live: 흐르는 호출의 조각만으로 상한을 넘긴다.
+    count, api.filler = (6, 500) if merge == "finished" else (600, 0)
+    api.fragments = [f"생각{n} " for n in range(count)]
+    api.mid, api.go = Event(), Event()
+
+    def thinking(events):
+        return "".join(e["text"] for e in events if e["type"] == "thinking_delta")
+
+    def merge(left, right):
+        return sorted({e["seq"]: e for e in [*left, *right]}.values(), key=lambda e: e["seq"])
+
+    with api.connect() as (client, _app):
+        tid = ask(client)["turn_id"]
+        assert api.mid.wait(5)
+        held = client.get(f"/api/qa/turns/{tid}").json()["events"]
+        cursor = held[-1]["seq"]
+        half = len(api.fragments) // 2
+        assert thinking(held) == "".join(api.fragments[:half])
+        api.go.set()
+        assert api.entered.wait(5)
+        polled = client.get(f"/api/qa/turns/{tid}?after={cursor}").json()["events"]
+        # 합친 사건은 마지막 조각 번호를 쓰고, 커서 뒤 글만 준다.
+        running = next(r for r in api.runners[-1]._requests.values() if r.turn_id == tid)
+        assert any(e.get("_parts") for e in running.events.events)
+        assert thinking(polled) == "".join(api.fragments[half:])
+        assert thinking(merge(held, polled)) == "".join(api.fragments)
+        api.release.set()
+        response = client.get(f"/api/qa/turns/{tid}/events", headers={"Last-Event-ID": str(cursor)})
+        streamed = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert thinking(held + streamed) == "".join(api.fragments)
+        saved_poll = client.get(f"/api/qa/turns/{tid}?after={cursor}").json()["events"]
+        assert thinking(merge(held, saved_poll)) == "".join(api.fragments)
+        process = client.get(f"/api/qa/turns/{tid}").json()["process"]
+        assert thinking(process["events"]) == "".join(api.fragments)
+        assert "_parts" not in json.dumps(process) and "event_parts" not in process
+
+
 @pytest.mark.parametrize("ending", ["stop", "timeout", "failure"])
 def test_terminal_events_saved_and_retry_clears(api, ending):
     with api.connect() as (client, app):
@@ -904,8 +957,8 @@ def test_live_source_gone_stream_publishes_only_redacted_failure(api, monkeypatc
         watching = Event()
         status = app.state.qa_runner.status
 
-        def observe_status(turn_id):
-            answer = status(turn_id)
+        def observe_status(turn_id, after=0):
+            answer = status(turn_id, after)
             watching.set()
             return answer
 

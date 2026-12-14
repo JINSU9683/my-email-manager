@@ -203,12 +203,15 @@ def test_failed_model_has_end_event_and_tokens():
     assert "private" not in json.dumps(events)
 
 
-def test_buffer_discards_model_tokens_stage_in_order():
+def test_buffer_discards_tokens_stage_but_keeps_model_events():
+    # 2026-12-14: model_start·model_end는 구조 사건이라 버리지 않는다(tokens·stage는 버린다).
     buffer = EventBuffer()
     buffer.emit(dict(type="model_start", call=1))
+    buffer.emit(dict(type="tokens", input=1, cached_input=0, output=1))
     for _ in range(500):
         buffer.emit(dict(type="stage", node="agent"))
-    assert not any(e["type"] == "model_start" for e in buffer.snapshot()["events"])
+    kinds = [e["type"] for e in buffer.snapshot()["events"]]
+    assert kinds[0] == "model_start" and "tokens" not in kinds
     buffer.emit(dict(type="draft", text="final", attempt=1, outcome="final"))
     buffer.end("failed", "timeout")
     assert len(buffer.snapshot()["events"]) == 500
