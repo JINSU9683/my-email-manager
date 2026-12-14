@@ -14,7 +14,6 @@ from mailmgr.features.qa.report import header_line, mail_header_fields
 
 _MAIL_FILE = re.compile(r"m-(\d+)(\.[ai][1-9]\d*)?\.md", re.ASCII)
 _MONTH = re.compile(r"\d{4}-\d{2}", re.ASCII)
-_HEADER_FIELDS = 4  # 제목·보낸 사람·받는 사람·날짜만 인용할 수 있다.
 _MAX_REPLIES = 10
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
 
@@ -236,8 +235,10 @@ class MailShellTree:
                 if ref.kind == "attachment":
                     self.opened_files[ref.blob_hash] = None
         header = self._header(mail)
+        # 메일 머리(제목·보낸 사람·받는 사람·있으면 숨은 참조·날짜)만 인용할 수 있다.
+        fields = len(mail_header_fields(mail.row, mail.recipients))
         lines = [
-            Line(line, entry.path, n, f"{path}#header" if n <= _HEADER_FIELDS else None, mail_id=mid)
+            Line(line, entry.path, n, f"{path}#header" if n <= fields else None, mail_id=mid)
             for n, line in enumerate(header, 1)
         ]
         quoted_at = len(mail.new_body.rstrip().splitlines()) if mail.new_body is not None else None

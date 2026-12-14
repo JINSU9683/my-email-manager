@@ -48,10 +48,11 @@ class MailQuery:
 
 @dataclass(frozen=True)
 class MailDetails:
-    """목록 줄에 붙이는 받는 사람·참조((이름, 주소))와 첨부 이름(본문 이미지 제외)."""
+    """목록 줄에 붙이는 받는 사람·참조·숨은 참조((이름, 주소))와 첨부 이름(본문 이미지 제외)."""
 
     to: tuple[tuple[str | None, str], ...] = ()
     cc: tuple[tuple[str | None, str], ...] = ()
+    bcc: tuple[tuple[str | None, str], ...] = ()
     attachments: tuple[str, ...] = ()
 
 
@@ -91,7 +92,7 @@ class FileRef:
 @dataclass(frozen=True)
 class MailText:
     row: MailRow
-    recipients: tuple[tuple[str, str | None, str | None], ...]
+    recipients: tuple[tuple[str, str | None, str | None], ...]  # (to·cc·bcc, 이름, 주소)
     body: str
     files: tuple[FileRef, ...]
     new_body: str | None = None  # 인용을 붙였을 때의 새 본문. None이면 body가 새 본문이다.

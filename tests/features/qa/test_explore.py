@@ -790,6 +790,24 @@ def test_mail_header_and_body_are_separate_evidence():
     assert (item["part"], item["text"]) == ("mail_header", header)
 
 
+def test_mail_header_bcc_line_and_date_line_both_stay_citable():
+    """숨은 참조 줄이 끼어도 머리 줄(날짜 포함)은 모두 머리글 근거로 인용할 수 있다."""
+    path = "mails/2026-11/m-000001.md"
+    hidden, date = "숨은 참조: 숨은 <h@y>", "날짜: 2026-11-01Z"
+    quotes = [{"source": 1, "quote": hidden}, {"source": 1, "quote": date}]
+    # 인용이 거부되면 다시 묻는다. 그 답(빈 보고)은 이 시험이 바라는 결과가 아니다.
+    retry = tool("report", quotes=[], note="")
+    deps = setup(sh(f"cat {path}"), tool("report", quotes=quotes, note=""), retry)
+    people = (("to", "나", "me@x"), ("bcc", "숨은", "h@y"))
+    deps.read.mails[1] = replace(deps.read.mails[1], recipients=people)
+    ledger = Ledger()
+    result = explore(deps, ledger)
+    assert [(ledger.get(n).part, ledger.get(n).text) for n in result.evidence] == [
+        ("mail_header", hidden),
+        ("mail_header", date),
+    ]
+
+
 @pytest.mark.parametrize("at_cap", [False, True])
 def test_report_retry_explains_rejections_and_keeps_first_evidence(monkeypatch, at_cap):
     monkeypatch.setattr(explore_agent, "EXPLORE_STEPS", 1 if at_cap else 3)

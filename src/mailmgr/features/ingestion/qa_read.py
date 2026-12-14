@@ -25,14 +25,17 @@ def body(conn: sqlite3.Connection, mid: int) -> str:
     )
 
 
-def recipients(conn: sqlite3.Connection, mid: int) -> tuple[tuple[str, str | None, str | None], ...]:
-    return tuple(
-        (r[0], r[1], r[2])
-        for r in conn.execute(
-            "SELECT kind,name,address FROM recipient WHERE mail_id=? AND kind IN ('to','cc') ORDER BY seq,id",
-            (mid,),
-        )
+def recipients(
+    conn: sqlite3.Connection, mid: int, *, bcc: bool = False
+) -> tuple[tuple[str, str | None, str | None], ...]:
+    """(종류, 이름, 주소). 숨은 참조는 `bcc`일 때만 더한다(받는 사람·참조 뒤, 2026-12-14)."""
+    kinds = "('to','cc','bcc')" if bcc else "('to','cc')"
+    rows = conn.execute(
+        f"SELECT kind,name,address FROM recipient WHERE mail_id=? AND kind IN {kinds}"  # noqa: S608 - 고정 SQL
+        " ORDER BY kind='bcc',seq,id",
+        (mid,),
     )
+    return tuple((r[0], r[1], r[2]) for r in rows)
 
 
 def attachment_matches(conn: sqlite3.Connection, name: str) -> dict[int, list[str]]:

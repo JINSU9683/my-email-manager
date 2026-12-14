@@ -3,7 +3,7 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-12-12
+last_updated: 2026-12-14
 ---
 
 # 데이터 모델
@@ -68,7 +68,7 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `raw_object` | 보관한 원본 개체 | `blob_hash`, `format`(msg·pst_props), `size`, `captured_at` |
 | `mail` | 메일 한 통(사본이 여럿이어도 하나) | `search_key`, `internet_message_id`, `canonical_raw_id`, `subject`, `sender_name`, `sender_address`, `sent_at`, `received_at`, `conversation_index`, `conversation_topic`, `in_reply_to`, `references_header`, `message_class`, `is_restored`, `embedded_in_attachment_id`, `fallback_key`(대체 키), `restored_key`(복원된 메일 식별) |
 | `mail_copy` | 사본(메일이 있는 위치) | `mail_id`, `source_id`, `folder_id`, `copy_key`(원천 안 사본 키), `nid`, `entry_id`, `raw_id`, `match_basis`(new·search_key·message_id·fallback), `last_seen_scan`, `last_modified_utc`, `status`(present·removed_from_mailbox·outside_offline_window·source_unregistered), `first_seen_at`, `last_seen_at`, `read`, `flag_status`, `categories` |
-| `recipient` | 받는 사람·참조·숨은 참조 | `mail_id`, `seq`, `kind`(to·cc·bcc), `name`, `address` |
+| `recipient` | 받는 사람·참조·숨은 참조(숨은 참조는 내가 보낸 메일에만 있다. 질문 도구와 메일 Markdown에 to·cc와 나눠 보인다, 2026-12-14) | `mail_id`, `seq`, `kind`(to·cc·bcc), `name`, `address` |
 | `attachment` | 첨부 | `mail_id`, `ordinal`, `filename`, `mime`, `content_id`, `size`, `blob_hash`, `method`(file·embedded_msg·ole), `is_inline` |
 
 - **메일 식별**: SearchKey가 같으면 같은 메일이다. SearchKey가 없거나 다르면 Internet-Message-ID가 같고 보낸 사람·보낸 시각(1분 이내)이 같을 때 같은 메일로 본다. 둘 다 없으면 보낸 사람·보낸 시각·제목·본문 해시로 만든 대체 키를 쓴다. 어떤 근거로 합쳤는지 `mail_copy`에 기록한다.
