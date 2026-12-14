@@ -108,7 +108,9 @@ _SHARED_CHUNKS = (
     "SELECT c.id FROM ("
     " SELECT a.blob_hash FROM eligible_mail e JOIN content_attachment a ON a.mail_id=e.id"
     " WHERE a.blob_hash IS NOT NULL UNION"
-    " SELECT b.blob_hash FROM eligible_mail e JOIN content_body_image b ON b.mail_id=e.id"
+    " SELECT b.blob_hash FROM eligible_mail e JOIN content_body_image b ON b.mail_id=e.id UNION"
+    " SELECT m.member_hash AS blob_hash FROM eligible_mail e JOIN content_archive_member m ON m.mail_id=e.id"
+    " WHERE m.status='ok' AND m.member_hash IS NOT NULL"
     ") f JOIN index_chunk c ON c.owner_key=f.blob_hash AND c.owner_kind IN ('attachment','image')"
 )
 _ELIGIBLE_IDS = "SELECT value AS id FROM json_each(?)"
@@ -554,6 +556,20 @@ class _Request:
                 key = filename_key(name)
                 if key:
                     owners.setdefault(key, []).append((mid, name))
+            if self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='view' AND name='content_archive_member'"
+            ).fetchone():
+                arc_where = " WHERE mail_id IN (" + _ELIGIBLE_IDS + ")" if scoped else ""
+                for mid, path, display_path in self.conn.execute(
+                    "SELECT mail_id, path, display_path FROM content_archive_member"  # noqa: S608
+                    + arc_where
+                    + " ORDER BY mail_id, attachment_id, ordinal",
+                    params,
+                ):
+                    leaf = str(path or "").rsplit("/", 1)[-1]
+                    key = filename_key(leaf)
+                    if key:
+                        owners.setdefault(key, []).append((int(mid), str(display_path)))
             self._name_owners[scoped] = owners
         return self._name_owners[scoped]
 
@@ -879,8 +895,10 @@ class _Request:
                         int(r[0])
                         for r in self.conn.execute(
                             "SELECT mail_id FROM content_attachment WHERE blob_hash=?"
-                            " UNION SELECT mail_id FROM content_body_image WHERE blob_hash=?",
-                            (chunk["owner_key"], chunk["owner_key"]),
+                            " UNION SELECT mail_id FROM content_body_image WHERE blob_hash=?"
+                            " UNION SELECT mail_id FROM content_archive_member"
+                            " WHERE member_hash=? AND status='ok'",
+                            (chunk["owner_key"], chunk["owner_key"], chunk["owner_key"]),
                         )
                     ]
                 owners = [mid for mid in mids if self.allowed(mid)]
@@ -955,8 +973,10 @@ class _Request:
                 " AND (? IS NULL OR part='quote'))"
                 " OR (? IS NULL AND owner_kind IN ('attachment','image') AND owner_key IN"
                 " (SELECT blob_hash FROM content_attachment WHERE mail_id=? UNION"
-                " SELECT blob_hash FROM content_body_image WHERE mail_id=?)) ORDER BY id",
-                (str(mid), chunk_id, chunk_id, mid, mid),
+                " SELECT blob_hash FROM content_body_image WHERE mail_id=? UNION"
+                " SELECT member_hash FROM content_archive_member"
+                " WHERE mail_id=? AND status='ok' AND member_hash IS NOT NULL)) ORDER BY id",
+                (str(mid), chunk_id, chunk_id, mid, mid, mid),
             ).fetchall()
             best = -1
             terms = self.s.tokenizer(query).casefold().split()
@@ -1006,7 +1026,9 @@ class _Request:
             " WHERE c.id!=:matched AND ((c.owner_kind='mail' AND c.owner_key=:owner)"
             " OR (:attachments AND c.owner_kind IN ('attachment','image') AND c.owner_key IN"
             " (SELECT blob_hash FROM content_attachment WHERE mail_id=:mid UNION"
-            " SELECT blob_hash FROM content_body_image WHERE mail_id=:mid)))"
+            " SELECT blob_hash FROM content_body_image WHERE mail_id=:mid UNION"
+            " SELECT member_hash FROM content_archive_member"
+            " WHERE mail_id=:mid AND status='ok' AND member_hash IS NOT NULL)))"
             " ORDER BY distance IS NULL,distance,CASE c.owner_kind WHEN 'mail' THEN 0"
             " WHEN 'attachment' THEN 1 ELSE 2 END,c.part,c.id",
             dict(

@@ -243,6 +243,19 @@ class FileInput:
     keyword_tokens: list[tuple[str, str]]
 
 
+def _has_archive_view(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='content_archive_member'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _archive_label(archive_name: str | None, member_path: str) -> str:
+    return f"{archive_name} / {member_path}" if archive_name else member_path
+
+
 def _file_raw_input(
     conn: sqlite3.Connection,
     kind: str,
@@ -259,6 +272,16 @@ def _file_raw_input(
             (key,),
         ).fetchone()
         first_name = (first[0] or "") if first else None
+        if first_name is None and _has_archive_view(conn):
+            arc = conn.execute(
+                "SELECT a.filename, m.path FROM content_archive_member m"
+                " JOIN attachment a ON a.id=m.attachment_id"
+                " WHERE m.member_hash=? AND m.status='ok'"
+                " ORDER BY m.mail_id, m.attachment_id, m.ordinal LIMIT 1",
+                (key,),
+            ).fetchone()
+            if arc is not None:
+                first_name = _archive_label(arc["filename"], str(arc["path"]))
     if first_name is not None:
         name = first_name
     else:
@@ -310,11 +333,19 @@ def _file_names(conn: sqlite3.Connection) -> FileNames:
         " ORDER BY mail_id,ordinal"
     ):
         result.setdefault(digest, name or "")
+    if _has_archive_view(conn):
+        for digest, arc_name, path in conn.execute(
+            "SELECT m.member_hash, a.filename, m.path FROM content_archive_member m"
+            " JOIN attachment a ON a.id=m.attachment_id"
+            " WHERE m.status='ok' AND m.member_hash IS NOT NULL"
+            " ORDER BY m.mail_id, m.attachment_id, m.ordinal"
+        ):
+            result.setdefault(str(digest), _archive_label(arc_name, str(path)))
     return result
 
 
 def _files(conn: sqlite3.Connection, mid: int) -> list[tuple[str, str, str]]:
-    """interpretation.mail_files와 같은 선택 규칙을 SQL로 구현한다."""
+    """interpretation.mail_files와 같은 선택 규칙을 SQL로 구현한다(선택된 압축 안 파일 포함)."""
     result: list[tuple[str, str, str]] = []
     for row in conn.execute(
         "SELECT b.blob_hash, a.filename FROM content_body_image b"
@@ -335,6 +366,19 @@ def _files(conn: sqlite3.Connection, mid: int) -> list[tuple[str, str, str]]:
         (mid,),
     ):
         result.append(("attachment", row["blob_hash"], row["filename"] or ""))
+    if _has_archive_view(conn):
+        for row in conn.execute(
+            "SELECT m.member_hash, a.filename, m.path, i.status AS img_status"
+            " FROM content_archive_member m"
+            " JOIN attachment a ON a.id=m.attachment_id"
+            " LEFT JOIN image i ON i.blob_hash=m.member_hash"
+            " WHERE m.mail_id=? AND m.status='ok' AND m.member_hash IS NOT NULL"
+            " AND COALESCE(i.is_decorative,0)=0"
+            " ORDER BY m.attachment_id, m.ordinal",
+            (mid,),
+        ):
+            kind = "image" if row["img_status"] is not None else "attachment"
+            result.append((kind, str(row["member_hash"]), _archive_label(row["filename"], str(row["path"]))))
     return result
 
 
@@ -626,11 +670,21 @@ def chunk_text(
         if key in skip_set:
             raise StaleChunk("색인에서 뺀 형식입니다. 다시 색인이 필요합니다")
         # 본문 이미지의 대체 파일 이름도 색인 때와 같은 첫 메일·본문 순서로 고른다.
-        refs = conn.execute(
-            "SELECT mail_id FROM content_attachment WHERE blob_hash=? UNION"
-            " SELECT mail_id FROM content_body_image WHERE blob_hash=? ORDER BY mail_id",
-            (key, key),
-        )
+        has_arc = _has_archive_view(conn)
+        if has_arc:
+            refs = conn.execute(
+                "SELECT mail_id FROM content_attachment WHERE blob_hash=? UNION"
+                " SELECT mail_id FROM content_body_image WHERE blob_hash=? UNION"
+                " SELECT mail_id FROM content_archive_member WHERE member_hash=? AND status='ok'"
+                " ORDER BY mail_id",
+                (key, key, key),
+            )
+        else:
+            refs = conn.execute(
+                "SELECT mail_id FROM content_attachment WHERE blob_hash=? UNION"
+                " SELECT mail_id FROM content_body_image WHERE blob_hash=? ORDER BY mail_id",
+                (key, key),
+            )
         for ref in refs:
             match = next(((k, name) for k, h, name in _files(conn, ref[0]) if h == key), None)
             if match:
@@ -894,6 +948,22 @@ class IndexJob:
                 states[mid] = self.mail_state(conn, int(mid)) in ELIGIBLE
             if states[mid]:
                 names[key] = display
+        if _has_archive_view(conn):
+            # 압축 안 파일은 상태 무관(nested·encrypted·not_selected 포함)으로 경로 마지막 부분을 넣는다.
+            for mid, path in conn.execute(
+                "SELECT m.mail_id, m.path FROM content_archive_member m"
+                " JOIN mail_body b ON b.mail_id=m.mail_id"
+                " ORDER BY m.mail_id, m.attachment_id, m.ordinal"
+            ):
+                leaf = str(path or "").rsplit("/", 1)[-1]
+                display = " ".join(leaf.split())
+                key = filename_key(display)
+                if not key or key in names:
+                    continue
+                if mid not in states:
+                    states[mid] = self.mail_state(conn, int(mid)) in ELIGIBLE
+                if states[mid]:
+                    names[key] = display
         count_batch = getattr(self.embedding, "count_tokens_batch", None)
         if callable(count_batch) and names:
             # 원격 어댑터면 이름 한 줄의 토큰 수를 한 번에 세어 최근 결과 캐시를 채운다.
@@ -1116,12 +1186,23 @@ class IndexJob:
         if not ids:
             return []
         sources = self.sources(conn, ids, quotes_by_mail=quotes_by_mail)
+        has_arc = _has_archive_view(conn)
+        if has_arc:
+            file_users_sql = (
+                "SELECT mail_id FROM content_attachment WHERE blob_hash=? AND is_inline=0 UNION"
+                " SELECT mail_id FROM content_body_image WHERE blob_hash=? UNION"
+                " SELECT mail_id FROM content_archive_member WHERE member_hash=? AND status='ok'"
+            )
+        else:
+            file_users_sql = (
+                "SELECT mail_id FROM content_attachment WHERE blob_hash=? AND is_inline=0 UNION"
+                " SELECT mail_id FROM content_body_image WHERE blob_hash=?"
+            )
         for owner, file_source in list(sources.items()):
             if owner[0] != "mail" and file_source.state != "indexed":
                 users = conn.execute(
-                    "SELECT mail_id FROM content_attachment WHERE blob_hash=? AND is_inline=0 UNION"
-                    " SELECT mail_id FROM content_body_image WHERE blob_hash=?",
-                    (owner[1], owner[1]),
+                    file_users_sql,
+                    (owner[1], owner[1], owner[1]) if has_arc else (owner[1], owner[1]),
                 )
                 if any(self.mail_state(conn, int(row[0])) == "indexed" for row in users):
                     sources[owner] = replace(file_source, state="indexed")
@@ -1150,9 +1231,8 @@ class IndexJob:
                 raise ModelMismatch("기존 색인의 임베딩 모델이 다르다. 색인을 처음부터 다시 만들어야 한다")
             if source is None and owner[0] != "mail" and owner[1] not in skipped:
                 users = conn.execute(
-                    "SELECT mail_id FROM content_attachment WHERE blob_hash=? AND is_inline=0 UNION"
-                    " SELECT mail_id FROM content_body_image WHERE blob_hash=?",
-                    (owner[1], owner[1]),
+                    file_users_sql,
+                    (owner[1], owner[1], owner[1]) if has_arc else (owner[1], owner[1]),
                 )
                 if any(self.mail_state(conn, int(r[0])) in ELIGIBLE for r in users):
                     continue

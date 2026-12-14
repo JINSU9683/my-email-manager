@@ -164,7 +164,7 @@ CREATE VIEW content_archive_member AS
         m.member_hash,
         m.size,
         m.status
-    FROM content_attachment a
+    FROM attachment a
     JOIN archive_member m ON m.archive_hash = a.blob_hash
     WHERE a.is_inline = 0;
 """,

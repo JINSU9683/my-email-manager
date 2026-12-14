@@ -37,7 +37,13 @@ from mailmgr.features.interpretation.domain.thread_card import (
     rule_card,
     wrap,
 )
-from mailmgr.features.interpretation.service import MailState, Release, _OutsideCalls, mail_files
+from mailmgr.features.interpretation.service import (
+    MailState,
+    Release,
+    _OutsideCalls,
+    archive_member_files,
+    mail_files,
+)
 
 THREAD_STAGE = "thread_card"
 DETAIL_STAGE = "thread_card_detail"
@@ -179,6 +185,30 @@ def thread_input(
             if version:
                 name += f" (판 {version['ordinal']}/{version['total']})"
             files.append((name, description))
+        # 압축 안 파일 결과는 카드 입력 글에는 넣되 지문(readings)에는 넣지 않는다(설계 2절).
+        for mref in archive_member_files(conn, mid):
+            if mref.blob_hash in skipped:
+                continue
+            if mref.kind == "image":
+                mgot = conn.execute(
+                    "SELECT t.status,t.description,s.status AS summary_status,s.summary"
+                    " FROM image_text t LEFT JOIN image_summary s USING(blob_hash) WHERE t.blob_hash=?",
+                    (mref.blob_hash,),
+                ).fetchone()
+                if mgot is None:
+                    continue
+                mdesc = mgot["summary"] if mgot["summary_status"] == "done" else mgot["description"]
+                mstatus = mgot["status"]
+            else:
+                mgot = conn.execute(
+                    "SELECT status,description FROM attachment_interpretation WHERE blob_hash=?",
+                    (mref.blob_hash,),
+                ).fetchone()
+                if mgot is None:
+                    continue
+                mdesc = mgot["description"]
+                mstatus = mgot["status"]
+            files.append((mref.filename or "(이름 없음)", mdesc if mstatus == "done" else "(해석 실패)"))
         sender = _person(row["sender_name"], row["sender_address"])
         recipients = tuple(
             _person(r["name"], r["address"])

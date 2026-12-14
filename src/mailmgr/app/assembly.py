@@ -132,12 +132,22 @@ def viewer_services(
                 "SELECT id FROM attachment WHERE mail_id=? AND blob_hash=? ORDER BY ordinal LIMIT 1",
                 (mid, row["owner_key"]),
             ).fetchone()
+            arc_ref = (
+                conn.execute(
+                    "SELECT attachment_id FROM content_archive_member"
+                    " WHERE mail_id=? AND member_hash=? AND status='ok'"
+                    " ORDER BY attachment_id, ordinal LIMIT 1",
+                    (mid, row["owner_key"]),
+                ).fetchone()
+                if ref is None
+                else None
+            )
             image = conn.execute(
                 "SELECT 1 FROM body_image WHERE mail_id=? AND blob_hash=?", (mid, row["owner_key"])
             ).fetchone()
-            if ref is None and image is None:
+            if ref is None and arc_ref is None and image is None:
                 raise KeyError(cid)
-            attachment_id = ref[0] if ref else None
+            attachment_id = ref[0] if ref else (arc_ref[0] if arc_ref else None)
         return {
             "text": chunk_text(conn, cid, skip=skip_rule(store.config)),
             "part": row["part"],

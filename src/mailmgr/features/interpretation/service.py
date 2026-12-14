@@ -210,13 +210,56 @@ def mail_files(conn: sqlite3.Connection, mid: int, body: str) -> list[FileRef]:
     return result
 
 
+def archive_member_files(conn: sqlite3.Connection, mid: int) -> list[FileRef]:
+    """메일에 붙은 압축의 선택된(`status='ok'`) 안 파일 목록. 지문 계산에는 넣지 않는다."""
+    has_view = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='content_archive_member'"
+        ).fetchone()
+        is not None
+    )
+    if not has_view:
+        return []
+    result: list[FileRef] = []
+    for idx, r in enumerate(
+        conn.execute(
+            "SELECT m.attachment_id, m.ordinal, m.display_path, m.member_hash,"
+            " i.is_decorative, i.status AS img_status"
+            " FROM content_archive_member m"
+            " LEFT JOIN image i ON i.blob_hash = m.member_hash"
+            " WHERE m.mail_id = ? AND m.status = 'ok' AND m.member_hash IS NOT NULL"
+            " ORDER BY m.attachment_id, m.ordinal",
+            (mid,),
+        ),
+        1,
+    ):
+        if r["is_decorative"]:
+            continue
+        kind = "image" if r["img_status"] is not None else "attachment"
+        result.append(
+            FileRef(
+                f"arc{r['attachment_id']}_{r['ordinal']}",
+                str(r["member_hash"]),
+                kind,
+                10000 + idx,
+                str(r["display_path"]),
+                None,
+            )
+        )
+    return result
+
+
 def eligible_hashes(conn: sqlite3.Connection, state: MailState) -> set[str]:
     mids = [
         int(r[0])
         for r in conn.execute("SELECT id FROM mail WHERE is_restored = 0")
         if state(conn, int(r[0])) in ELIGIBLE
     ]
-    return {ref.blob_hash for mid in mids for ref in mail_files(conn, mid, "")}
+    return {
+        ref.blob_hash
+        for mid in mids
+        for ref in (*mail_files(conn, mid, ""), *archive_member_files(conn, mid))
+    }
 
 
 class FilesJob(_OutsideCalls):
@@ -261,7 +304,13 @@ class FilesJob(_OutsideCalls):
             return []
         skipped = self._skipped_hashes(conn)
         refs = (
-            [ref for mid in mail_ids for ref in mail_files(conn, mid, "")] if mail_ids is not None else None
+            [
+                ref
+                for mid in mail_ids
+                for ref in (*mail_files(conn, mid, ""), *archive_member_files(conn, mid))
+            ]
+            if mail_ids is not None
+            else None
         )
         eligible = (
             {ref.blob_hash for ref in refs} if refs is not None else eligible_hashes(conn, self.mail_state)
@@ -288,7 +337,7 @@ class FilesJob(_OutsideCalls):
                 ref.blob_hash
                 for r in conn.execute("SELECT id FROM mail WHERE is_restored = 0")
                 if self.mail_state(conn, int(r[0])) in ELIGIBLE
-                for ref in mail_files(conn, int(r[0]), "")
+                for ref in (*mail_files(conn, int(r[0]), ""), *archive_member_files(conn, int(r[0])))
                 if ref.kind == "attachment"
             }
         ) - skipped
@@ -468,7 +517,21 @@ class FilesJob(_OutsideCalls):
                 "SELECT filename, mime FROM attachment WHERE blob_hash = ? ORDER BY mail_id, ordinal LIMIT 1",
                 (h,),
             ).fetchone()
-            text = f"파일 이름: {meta['filename'] if meta else ''}; 형식: {meta['mime'] if meta else ''}; "
+            name = meta["filename"] if meta else None
+            mime = meta["mime"] if meta else ""
+            if (
+                name is None
+                and conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='view' AND name='content_archive_member'"
+                ).fetchone()
+            ):
+                arc_meta = conn.execute(
+                    "SELECT display_path FROM content_archive_member WHERE member_hash = ?"
+                    " ORDER BY mail_id, ordinal LIMIT 1",
+                    (h,),
+                ).fetchone()
+                name = arc_meta[0] if arc_meta else ""
+            text = f"파일 이름: {name or ''}; 형식: {mime}; "
             text += f"규칙 추출 상태: {raw['status'] if raw else '이미지 형식 미지원 또는 장식'}. "
             text += "내용은 읽지 못했다."
         self._switch(conn, DESCRIPTION_STAGE)
@@ -524,12 +587,27 @@ class FilesJob(_OutsideCalls):
                 now_utc(),
             ),
         )
-        # 공유 이미지를 쓰는 메일 모두의 검색 색인을 갱신한다.
-        for row in conn.execute(
-            "SELECT mail_id FROM body_image WHERE blob_hash=? UNION"
-            " SELECT mail_id FROM attachment WHERE blob_hash=?",
-            (h, h),
-        ):
+        # 공유 이미지를 쓰는 메일 모두의 검색 색인을 갱신한다(압축 안 이미지 포함).
+        has_arc = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='view' AND name='content_archive_member'"
+            ).fetchone()
+            is not None
+        )
+        if has_arc:
+            mids_sql = (
+                "SELECT mail_id FROM body_image WHERE blob_hash=? UNION"
+                " SELECT mail_id FROM attachment WHERE blob_hash=? UNION"
+                " SELECT mail_id FROM content_archive_member WHERE member_hash=? AND status='ok'"
+            )
+            mids_args: tuple[str, ...] = (h, h, h)
+        else:
+            mids_sql = (
+                "SELECT mail_id FROM body_image WHERE blob_hash=? UNION"
+                " SELECT mail_id FROM attachment WHERE blob_hash=?"
+            )
+            mids_args = (h, h)
+        for row in conn.execute(mids_sql, mids_args):
             publish(conn, MAIL_INTERPRETED, {"mail_id": row[0]})
 
     def _scan(self, conn: sqlite3.Connection, h: str) -> None:
@@ -739,6 +817,28 @@ def mail_input(
         if not is_skipped:
             active_files.append(ref)
             active_readings.append(reading)
+    # 압축 안 선택된 파일의 결과는 입력 글에는 넣되 지문(fp_files·fp_readings)에는 넣지 않는다(설계 2절).
+    for mref in archive_member_files(conn, mid):
+        if mref.blob_hash in skipped:
+            continue
+        if mref.kind == "image":
+            img = conn.execute("SELECT status FROM image WHERE blob_hash = ?", (mref.blob_hash,)).fetchone()
+            if img is not None and img["status"] == "unsupported":
+                active_files.append(mref)
+                active_readings.append({"status": "failed"})
+                continue
+            mgot = conn.execute("SELECT * FROM image_text WHERE blob_hash = ?", (mref.blob_hash,)).fetchone()
+        else:
+            mgot = conn.execute(
+                "SELECT * FROM attachment_interpretation WHERE blob_hash = ?", (mref.blob_hash,)
+            ).fetchone()
+        if mgot is None:
+            continue
+        mreading = {
+            key: dict(mgot)[key] for key in dict(mgot) if key not in {"created_at", "ai_run_id", "attempts"}
+        }
+        active_files.append(mref)
+        active_readings.append(mreading)
     reply = reply_context(conn, mid)
     subject = mail["subject"] or "(제목 없음)"
     payload: dict[str, Any] = {
