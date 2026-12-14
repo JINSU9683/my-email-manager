@@ -2,6 +2,7 @@ import { useState } from 'react'
 import './qa-call-value.css'
 
 const labels: Record<string, string> = {
+  sender_name: '보낸 사람', sender_address: '보낸 주소', source: '원천', quote: '근거 문장', quotes: '근거 목록',
   items: '항목', results: '검색 결과', mail_id: '메일 번호', date: '날짜', body: '본문', summary: '요약',
   total: '전체', id: '식별자', type: '유형', title: '제목', answer: '답변', description: '설명',
   messages: '대화 메시지', tools: '사용 가능한 도구', tool_calls: '도구 호출', args: '호출 인자',
@@ -21,16 +22,55 @@ function parse(text: string): unknown {
   try { return JSON.parse(trimmed) } catch { return }
 }
 
+// 도구가 보내는 한 줄짜리 머리글과 일반 문장을 구분한다. 잘린 JSON은 원문으로 둔다.
+type Part = { prefix?: string; data: unknown }
+function splitResult(text: string): Part[] {
+  const parts: Part[] = []
+  let plain: string[] = []
+  function flush() {
+    if (plain.length) parts.push({ data: plain.join('\n') })
+    plain = []
+  }
+  for (const line of text.split('\n')) {
+    const header = /^\s*(\[\d+\](?:\s*\(머리글\))?)\s*(\{.*\})\s*$/.exec(line)
+    const data = parse(header?.[2] ?? line)
+    if (data === undefined) {
+      plain.push(line)
+      continue
+    }
+    flush()
+    parts.push({ prefix: header?.[1], data })
+  }
+  if (!parts.length) return []
+  flush()
+  return parts
+}
+
+function Mixed({ parts, depth, field }: { parts: Part[]; depth: number; field: string }) {
+  const [limit, setLimit] = useState(40)
+  return <div className="qa-value-mixed">
+    {parts.slice(0, limit).map(({ prefix, data }, i) => typeof data === 'string'
+      ? <div key={i} className="qa-value-text">{data}</div>
+      : <div key={i} className="qa-value-block">
+          {prefix && <div className="qa-value-reference">근거 {prefix}</div>}
+          <Value value={data} depth={depth + 1} field={field} />
+        </div>)}
+    {parts.length > limit && <button onClick={() => setLimit(limit + 40)}>더 보기 · {parts.length - limit}개 남음</button>}
+  </div>
+}
+
 function Field({ name, value, depth }: { name: string; value: unknown; depth: number }) {
   const [expanded, setExpanded] = useState(false)
   const folded = name === 'tools' || name === 'additional_kwargs' || name === 'response_metadata' ||
     name === 'thinking' || (depth >= 5 && typeof value === 'object' && value !== null)
   const title = <>{label(name)}{label(name) !== name && <code>{name}</code>}
     {Array.isArray(value) && <span>{value.length}개</span>}</>
+  const compact = typeof value !== 'object' && (typeof value !== 'string' ||
+    (value.length < 96 && !value.includes('\n') && !/^\s*[[{]/.test(value)))
   const child = <Value value={value} depth={depth + 1} field={name} />
   return folded ? <details className="qa-value-field" onToggle={e => setExpanded(e.currentTarget.open)}>
     <summary>{title}</summary>{expanded && child}
-  </details> : <div className="qa-value-field"><div className="qa-value-key">{title}</div>{child}</div>
+  </details> : <div className="qa-value-field" data-compact={compact || undefined}><div className="qa-value-key">{title}</div>{child}</div>
 }
 
 function Items({ items, depth, field }: { items: unknown[]; depth: number; field: string }) {
@@ -68,12 +108,15 @@ function Value({ value, depth, field }: { value: unknown; depth: number; field: 
     const parsed = parse(value)
     if (parsed !== undefined) return <Value value={parsed} depth={depth + 1} field={field} />
     // 도구 응답은 자료 안내문 뒤에 JSON이 오거나 줄마다 별개의 JSON을 담기도 한다.
-    if (/\n\s*[[{]/.test(value)) {
-      const lines = value.split('\n')
-      const rest = parse(lines.slice(1).join('\n'))
-      if (rest !== undefined) return <><div className="qa-value-note">{lines[0]}</div><Value value={rest} depth={depth + 1} field={field} /></>
-      const parts = lines.map(line => parse(line) ?? line)
-      if (parts.some(part => typeof part !== 'string')) return <Items items={parts} field={field} depth={depth} />
+    if (value.includes('{') || value.includes('[')) {
+      const newline = value.indexOf('\n')
+      if (newline > 0) {
+        const rest = parse(value.slice(newline + 1))
+        if (rest !== undefined && !parse(value.slice(0, newline)) && !/^\s*\[\d+\]/.test(value))
+          return <><div className="qa-value-note">{value.slice(0, newline)}</div><Value value={rest} depth={depth + 1} field={field} /></>
+      }
+      const parts = splitResult(value)
+      if (parts.length) return <Mixed parts={parts} field={field} depth={depth} />
     }
     if (!value) return <span className="qa-value-empty">빈 문자열</span>
   }

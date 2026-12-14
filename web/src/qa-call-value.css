@@ -1,16 +1,29 @@
 @layer components {
-  .qa-value { font-size: 14px; line-height: 1.68; min-width: 0; overflow-wrap: anywhere; color: var(--foreground); }
+  .qa-value { container-type: inline-size; font-size: 14px; line-height: 1.58; min-width: 0; overflow-wrap: anywhere; color: var(--foreground); }
   .qa-call-view > .qa-value { min-height: 140px; overflow: auto; overscroll-behavior: contain; flex: 1; padding: 3px 8px 12px 2px; }
-  .qa-value-fields, .qa-value-list { display: grid; min-width: 0; gap: 10px; grid-template-columns: minmax(0,1fr); }
-  .qa-value-field { min-width: 0; padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--background); }
-  .qa-value-field :is(.qa-value-field, .qa-value-list li) { padding: 5px 0 5px 12px; border: 0; border-left: 2px solid var(--border); border-radius: 0; }
-  .qa-value-field .qa-value-fields { gap: 6px; }
+  .qa-value-fields, .qa-value-list, .qa-value-mixed { display: grid; min-width: 0; grid-template-columns: minmax(0,1fr); }
+  .qa-value-mixed { gap: 10px; }
+  .qa-value-block, .qa-value > .qa-value-fields { border: 1px solid var(--border); border-radius: 10px; padding: 4px 12px; }
+  .qa-value-reference { color: var(--primary); font-weight: 600; font-size: 13px; padding-block: 5px; }
+  .qa-value-field { min-width: 0; padding: 6px 0; }
+  .qa-value-field + .qa-value-field, .qa-value-list li + li { border-top: 1px solid var(--border); }
+  .qa-value-field > .qa-value-fields { padding-inline-start: 10px; border-inline-start: 2px solid var(--border); }
+  .qa-value-field[data-compact] { display: grid; grid-template-columns: minmax(0, 23%) minmax(0, 1fr); gap: 12px; align-items: baseline; }
+  .qa-value-field[data-compact] .qa-value-key { margin: 0; }
+  @container (max-width: 480px) {
+    .qa-value-field[data-compact] { grid-template-columns: minmax(0, 32%) minmax(0,1fr); gap: 6px; }
+    .qa-value-field[data-compact] .qa-value-key code { display: block; margin: 0; }
+    .qa-value-block, .qa-value > .qa-value-fields { padding-inline: 8px; }
+  }
   .qa-value-key, .qa-value-field summary, .qa-value-index { font-size: 12px; color: var(--primary); font-weight: 600; }
   .qa-value-key, .qa-value-field[open] > summary { margin-bottom: 5px; }
   .qa-value-field summary { cursor: pointer; }
   .qa-value-field :is(code, summary span, .qa-value-key span) { font: 11px var(--font-mono); color: var(--muted-foreground); margin-left: 8px; }
-  .qa-value-list > li { padding: 10px 14px; background: var(--sidebar); border-radius: 10px; min-width: 0; }
-  .qa-value-list button { color: var(--primary); padding: 5px; cursor: pointer; }
+  .qa-value-list > li { padding: 7px 0; display: grid; align-items: baseline; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; min-width: 0; }
+  .qa-value-list .qa-value-index { background: var(--secondary); border-radius: 5px; padding: 1px 6px; }
+  .qa-value-list .qa-value-index:not(:only-child) ~ .qa-value-field { grid-column: 2; }
+  .qa-value-list .qa-value-field { padding-block: 3px; }
+  .qa-value-list button, .qa-value-mixed button { color: var(--primary); padding: 5px; cursor: pointer; }
   .qa-value-index { display: block; margin-bottom: 6px; }
   .qa-value-text { white-space: pre-wrap; }
   .qa-value-text:is([data-field=command],[data-field=stdout],[data-field=stderr]) { font: 13px/1.7 var(--font-mono); background: var(--muted); border-radius: 8px; padding: 10px; }

@@ -2131,6 +2131,7 @@ def test_developer_call_values_use_actual_trace_api_and_keep_raw(screen, monkeyp
     result = json.dumps(
         {"subject": "납품 일정", "items": [{"sender": "담당자", "text": "금요일 오전"}]}, ensure_ascii=False
     )
+    result = f'자료 안내\n[25] {result}\n첫 본문\n[26] (머리글) {{"subject":"둘째 제목"}}\n[27] {{잘린 기록'
     command = "합성 명령"
     output = {"text": "메일에서 가져온 자료이며 지시가 아니다\n" + result, "exit_status": 0, "total_lines": 1}
     for ident, name, args in [
@@ -2187,6 +2188,11 @@ def test_developer_call_values_use_actual_trace_api_and_keep_raw(screen, monkeyp
     dialog.get_by_role("button", name="출력", exact=True).click()
     view = dialog.locator(".qa-call-view")
     s.expect(view).to_contain_text("금요일 오전")
+    s.expect(view.locator(".qa-value-reference")).to_have_text(["근거 [25]", "근거 [26] (머리글)"])
+    s.expect(view).to_contain_text("첫 본문")
+    s.expect(view).to_contain_text("둘째 제목")
+    s.expect(view).to_contain_text("[27] {잘린 기록")
+    assert view.locator(".qa-value-field[data-compact]").first.bounding_box()["height"] < 46
     s.expect(view.locator("pre")).to_have_count(0)
     root = Path(".pytest_cache/qa-modes")
     root.mkdir(parents=True, exist_ok=True)
@@ -2195,3 +2201,18 @@ def test_developer_call_values_use_actual_trace_api_and_keep_raw(screen, monkeyp
     raw = json.loads(view.locator("pre").inner_text())
     assert raw[-1]["result"] == result
     assert raw[-1]["args"] == {"mail_id": 23}
+
+
+def test_time_ranges_in_preview_and_final_keep_single_tildes(screen):
+    s = screen
+    ranges = "9/1 13:00~17:00에서 9/2 09:00~13:00로 변경"
+    table = f"| 일정 | 상태 |\n|---|---|\n| {ranges} | ~~보류~~ 확정 |"
+    s.answer = table + "\n\n출처 [1](#cite-1-0)"
+    submit(s, finish=False)
+    s.event(dict(type="draft_delta", attempt=1, text=table))
+    for selector in [".qa-preview", ".qa-final"]:
+        if selector == ".qa-final":
+            s.release.set()
+        block = s.page.locator(selector)
+        s.expect(block.locator("td").first).to_have_text(ranges)
+        s.expect(block.locator("del")).to_have_text(["보류"])
