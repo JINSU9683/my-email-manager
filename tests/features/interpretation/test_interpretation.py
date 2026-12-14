@@ -15,7 +15,7 @@ from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 from mailmgr.core.markdown.documents import clean, extension
 from mailmgr.core.store import Store
-from mailmgr.features.ingestion.okf import OKF_RENDER, OkfRenderJob, OkfWriter
+from mailmgr.features.ingestion.okf import FORMAT_VERSION, OKF_RENDER, OkfRenderJob, OkfWriter
 from mailmgr.features.interpretation.domain.rules import parse_mail_reply, summary_rule
 from mailmgr.features.interpretation.service import (
     DESCRIPTION_STAGE,
@@ -351,7 +351,7 @@ def test_sample_pipeline_layers_links_relations_and_determinism(extracted_store:
     assert len(list(root.glob("ai/mails/*/m-*.md"))) >= 201
     for p in originals:
         text = p.read_text("utf-8")
-        assert "layer: normalized" in text and "format_version: 3" in text
+        assert "layer: normalized" in text and f"format_version: {FORMAT_VERSION}" in text
         assert not any(v in text for v in (SUMMARY, DESCRIPTION, "모델 그림 설명", "自动生成"))
         mid = int(p.stem[2:])
         source = "\n\n".join(

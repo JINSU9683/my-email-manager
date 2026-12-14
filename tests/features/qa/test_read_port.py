@@ -314,6 +314,25 @@ def test_mail_details_show_recipients_and_attachments_except_inline_images(qa_st
     }
 
 
+def test_mail_details_and_text_show_bcc_apart_but_thread_people_and_unreplied_ignore_it(
+    qa_store: Store,
+) -> None:
+    """숨은 참조는 받는 사람·참조와 나눠 보이고, 스레드 참여자·미회신 판단에는 넣지 않는다."""
+    conn = qa_store.writer
+    save_profile(qa_store.config, Profile(("나",), ("me@x",)))
+    add_mail(conn, 1, sender="me@x", to=("a@x",), cc=("c@x",), bcc=("hidden@y",), thread=1)
+    add_mail(conn, 2, to=("a@x",), bcc=("me@x",))
+    port = reader(qa_store)
+    details = port.mail_details([1])
+    assert details[1].to == (("받는 사람 0", "a@x"),) and details[1].cc == (("받는 사람 1", "c@x"),)
+    assert details[1].bcc == (("받는 사람 2", "hidden@y"),)
+    text = port.mail_text(1)
+    assert text is not None and [r[0] for r in text.recipients] == ["to", "cc", "bcc"]
+    status = port.thread_status(1)
+    assert status is not None and "받는 사람 2" not in status.participants
+    assert 2 not in {c.row.mail_id for c in port.unreplied_candidates()}
+
+
 def test_group_mails_counts_by_sender_domain_and_local_date(qa_store: Store) -> None:
     conn = qa_store.writer
     noon = datetime.combine(datetime(2026, 11, 10).date(), time(12)).astimezone(UTC).isoformat()

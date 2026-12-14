@@ -10,7 +10,13 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import NOTE_CHARS, row_header
 from mailmgr.features.qa.ports import EvidenceResult, FileRef, MailDetails, MailGroup, MailText, RelatedThread
-from mailmgr.features.qa.report import local_time, localize_dates, mail_line
+from mailmgr.features.qa.report import (
+    local_time,
+    localize_dates,
+    mail_header_fields,
+    mail_line,
+    mail_source_heading,
+)
 from mailmgr.features.qa.tools import DATA_BANNER, MAIN_TOOLS, TOOL_RESULT_CHARS, Executor, validate_call
 
 from .fakes import BODY, row, setup, tool
@@ -98,6 +104,27 @@ def test_list_mails_show_puts_recipients_and_attachments_in_each_mail_header():
     assert "| 받는 사람: 김철수 <kim@a.example> | 참조: lee@b.example | 첨부: 일정.xlsx" in text
     assert '"mail_id"' not in text
     assert deps.read.detail_calls == [[1]]
+
+
+def test_list_mails_show_recipients_puts_bcc_apart_from_to_and_cc():
+    deps = setup()
+    deps.read.mails = {1: MailText(row(1), (), "", ())}
+    many = tuple((f"숨은 {n}", f"h{n}@y") for n in range(12))
+    deps.read.details = {1: MailDetails(to=((None, "a@x"),), bcc=many)}
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("list_mails", show=["recipients"]))
+    header = ledger.get(2).header
+    assert header["to"] == ["a@x"] and "cc" not in header
+    assert header["bcc"][:2] == ["숨은 0 <h0@y>", "숨은 1 <h1@y>"] and header["bcc"][-1] == "외 2명"
+    assert "| 받는 사람: a@x | 숨은 참조: 숨은 0 <h0@y>, " in text
+
+
+def test_mail_headers_show_bcc_on_its_own_line_only_when_present():
+    people = (("to", "가", "a@x"), ("cc", None, "c@x"), ("bcc", "숨은", "h@y"))
+    assert mail_header_fields(row(1), people)[2:4] == ["받는 사람: 가 <a@x>, c@x", "숨은 참조: 숨은 <h@y>"]
+    assert not any(f.startswith("숨은 참조") for f in mail_header_fields(row(1), people[:2]))
+    _, details = mail_source_heading(row(1), MailText(row(1), people, "", ()))
+    assert details == ("받는 사람: 가 <a@x>, c@x", "숨은 참조: 숨은 <h@y>")
 
 
 def test_mail_line_is_one_short_text_line():
@@ -1346,6 +1373,7 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     # 2026-11-29 find_people의 limit 인자를 없앴다(늘 최대 10명).
     # 2026-11-29 digest_period를 없앴다.
     # 2026-12-05 explore 찾는 범위를 등재 메일 전체로 적었다(기록 전용 메일 문서를 뺌).
+    # 2026-12-14 list_mails show의 recipients 설명에 숨은 참조를 더했다.
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
         names = {spec.name for spec in specs}
@@ -1353,8 +1381,8 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "ab189cf46e2b1331e4908dc526d9ba1875f65f7d4467692f2ce59ac005b4aa55",
-        "6cac01f006f5132e7ef2d63ebf2437692cb1ec16ba9fd9bf29932fc52d16b030",
+        "4a9039ffdb0e41b4a042cc4fed04554a3919481992f94dac59959475eea774ee",
+        "6f4f87f93b39dbedbb92e11179c9c80610946716b29966e4730be5a1cfe62cd8",
     ]
 
 

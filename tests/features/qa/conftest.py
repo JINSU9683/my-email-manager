@@ -24,6 +24,7 @@ def add_mail(
     body: str = "새 본문 확인 부탁드립니다.",
     to: tuple[str, ...] = ("me@x",),
     cc: tuple[str, ...] = (),
+    bcc: tuple[str, ...] = (),
     restored: bool = False,
 ) -> None:
     date = date or datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -34,7 +35,8 @@ def add_mail(
     )
     conn.execute("INSERT INTO triage_override VALUES (?,?,?)", (mid, state, date))
     conn.execute("INSERT INTO mail_body VALUES (?,'plain',?,1,'')", (mid, body))
-    for seq, (kind, address) in enumerate([*(("to", a) for a in to), *(("cc", a) for a in cc)]):
+    people = [*(("to", a) for a in to), *(("cc", a) for a in cc), *(("bcc", a) for a in bcc)]
+    for seq, (kind, address) in enumerate(people):
         conn.execute(
             "INSERT INTO recipient(mail_id,seq,kind,name,address) VALUES (?,?,?,?,?)",
             (mid, seq, kind, f"받는 사람 {seq}", address),

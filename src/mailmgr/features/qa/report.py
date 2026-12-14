@@ -51,7 +51,7 @@ def localize_dates(value: Any) -> Any:
     return value
 
 
-_LINE_EXTRAS = (("to", "받는 사람"), ("cc", "참조"), ("attachments", "첨부"))
+_LINE_EXTRAS = (("to", "받는 사람"), ("cc", "참조"), ("bcc", "숨은 참조"), ("attachments", "첨부"))
 
 
 def mail_line(header: dict[str, object], thread_id: int | None = None) -> str:
@@ -86,17 +86,20 @@ def _person(name: str | None, address: str | None) -> str:
     return f"{name} <{address}>" if name and address else name or address or ""
 
 
-def _recipients(recipients: Sequence[tuple[str, str | None, str | None]]) -> str:
-    return ", ".join(_person(name, addr) for _, name, addr in recipients)
+def _recipients(recipients: Sequence[tuple[str, str | None, str | None]], *, bcc: bool = False) -> str:
+    """받는 사람·참조(기본) 또는 숨은 참조만 이어 쓴다."""
+    return ", ".join(_person(name, addr) for kind, name, addr in recipients if (kind == "bcc") == bcc)
 
 
 def mail_header_fields(row: MailRow, recipients: Sequence[tuple[str, str | None, str | None]]) -> list[str]:
+    """메일 읽기 머리. 숨은 참조가 있으면 받는 사람 다음 줄에 따로 보인다(2026-12-14)."""
     sender = _person(row.sender_name, row.sender_address)
-    recipients_text = _recipients(recipients)
+    hidden = _recipients(recipients, bcc=True)
     return [
         f"제목: {header_line(row.subject)}",
         f"보낸 사람: {header_line(sender)}",
-        f"받는 사람: {header_line(recipients_text)}",
+        f"받는 사람: {header_line(_recipients(recipients))}",
+        *([f"숨은 참조: {header_line(hidden)}"] if hidden else []),
         f"날짜: {header_line(row.date)}",
     ]
 
@@ -110,9 +113,12 @@ def mail_source_heading(row: MailRow, mail: MailText | None) -> tuple[tuple[str,
     if mail is None:
         return heading, ()
     recipients = header_line(_recipients(mail.recipients), 150)
+    hidden = header_line(_recipients(mail.recipients, bcc=True), 150)
     names = header_line(", ".join(ref.name for ref in mail.files if ref.name), 150)
     details = tuple(
-        f"{label}: {text}" for label, text in (("받는 사람", recipients), ("첨부", names)) if text
+        f"{label}: {text}"
+        for label, text in (("받는 사람", recipients), ("숨은 참조", hidden), ("첨부", names))
+        if text
     )
     return heading, details
 

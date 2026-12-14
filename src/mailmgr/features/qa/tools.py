@@ -227,7 +227,8 @@ _MAIN_DEFINITIONS = (
             "show": {
                 "type": "array",
                 "items": {"type": "string", "enum": ["recipients", "attachments"]},
-                "description": "recipients는 받는 사람·참조, attachments는 첨부 파일 이름을 줄마다 붙인다",
+                "description": "recipients는 받는 사람·참조·숨은 참조, "
+                "attachments는 첨부 파일 이름을 줄마다 붙인다",
             },
             "group_by": {
                 "type": "string",
@@ -961,7 +962,7 @@ class Executor:
         for mid, detail in self.deps.read.mail_details(mail_ids).items():
             extra: dict[str, list[str]] = {}
             if "recipients" in show:
-                for key, people in (("to", detail.to), ("cc", detail.cc)):
+                for key, people in (("to", detail.to), ("cc", detail.cc), ("bcc", detail.bcc)):
                     if people:
                         names = [f"{name} <{address}>" if name else address for name, address in people]
                         extra[key] = _capped(names, "명")

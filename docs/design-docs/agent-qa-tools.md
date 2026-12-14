@@ -84,7 +84,7 @@ status: draft
 | `has_attachment` | boolean |  |  | true면 첨부 파일이 있는 메일, false면 없는 메일. 본문에 넣은 이미지는 첨부가 아니다 |
 | `domains` | string[] |  | 개수≥1, 개수≤5, 항목 길이≥3, 길이≤253 | 주소 @ 뒤 도메인 전체(예: abc.co.kr, 하위 도메인은 따로 넣는다). 여러 개면 하나라도. 이것만 주면 그 도메인과 오간 메일 전부. sender=me와 함께면 받는 사람·참조의, recipient=me와 함께면 보낸 사람의 도메인 |
 | `subject` | string[] |  | 개수≥1, 개수≤5, 항목 길이≥1, 길이≤100 | 제목에 든 낱말(대소문자 무시). 여러 개면 하나라도 든 메일 |
-| `show` | string[] |  | 항목 `recipients` · `attachments` | recipients는 받는 사람·참조, attachments는 첨부 파일 이름을 줄마다 붙인다 |
+| `show` | string[] |  | 항목 `recipients` · `attachments` | recipients는 받는 사람·참조·숨은 참조, attachments는 첨부 파일 이름을 줄마다 붙인다 (2026-12-14 숨은 참조 더함) |
 | `group_by` | string |  | `sender` · `sender_domain` · `date` | 목록 대신 묶음별 메일 수만 보인다. sender는 보낸 사람 주소, sender_domain은 보낸 사람 도메인, date는 현지 날짜별 |
 | `order` | string |  | `newest` · `oldest`, 기본 `"newest"` | newest는 최신부터(기본), oldest는 오래된 것부터 |
 | `offset` | integer |  | ≥0, ≤100000, 기본 `0` | 잘린 목록에 안내된 다음 쪽 값 |

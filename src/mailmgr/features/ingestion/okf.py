@@ -42,8 +42,9 @@ from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.markdown.documents import clean, expose, extension, label
 from mailmgr.core.store import BlobStore
 
-# 3(2026-12-05): 기록 전용 메일 문서를 뺀다. 올리면 기존 묶음을 모두 다시 만든다.
-FORMAT_VERSION = 3
+# 3(2026-12-05): 기록 전용 메일 문서를 뺀다. 4(2026-12-14): 머리에 숨은 참조 `bcc`를 더한다.
+# 올리면 기존 묶음을 모두 다시 만든다.
+FORMAT_VERSION = 4
 OKF_RENDER = "ingestion.okf_render"
 SUBSCRIBER = "ingestion.okf"
 MAX_RECIPIENTS = 10
@@ -273,6 +274,7 @@ class OkfWriter:
         ).fetchall()
         to = [_person(r["name"], r["address"]) for r in rcpts if r["kind"] == "to"]
         cc = [_person(r["name"], r["address"]) for r in rcpts if r["kind"] == "cc"]
+        bcc = [_person(r["name"], r["address"]) for r in rcpts if r["kind"] == "bcc"]
         body_cids = self._body_image_hashes(mail_id)
         listed = listed_attachments(self.conn, mail_id)
         member = self.conn.execute("SELECT * FROM thread_member WHERE mail_id = ?", (mail_id,)).fetchone()
@@ -289,9 +291,11 @@ class OkfWriter:
             )
         ]
         sender = _person(m["sender_name"], m["sender_address"])
+        # 설명의 받는 사람은 받는 사람·참조만 센다(숨은 참조는 머리 `bcc`에만).
+        shown = [r for r in rcpts if r["kind"] != "bcc"]
         others = len(to) + len(cc) - 1
-        first_to = rcpts[0]["name"] or rcpts[0]["address"] if rcpts else ""
-        desc_to = f" → {first_to}" + (f" 외 {others}명" if others > 0 else "") if rcpts else ""
+        first_to = shown[0]["name"] or shown[0]["address"] if shown else ""
+        desc_to = f" → {first_to}" + (f" 외 {others}명" if others > 0 else "") if shown else ""
         desc = f"{m['sender_name'] or m['sender_address'] or '(알 수 없음)'}{desc_to}, {_local(m['sent_at'])}"
         if listed:
             desc += f", 첨부 {len(listed)}"
@@ -328,6 +332,9 @@ class OkfWriter:
         fm.append(f"cc: {_q(cc[:MAX_RECIPIENTS])}")
         if len(cc) > MAX_RECIPIENTS:
             fm.append(f"cc_count: {len(cc)}")
+        fm.append(f"bcc: {_q(bcc[:MAX_RECIPIENTS])}")
+        if len(bcc) > MAX_RECIPIENTS:
+            fm.append(f"bcc_count: {len(bcc)}")
         fm += [
             f"triage: {self.state(mail_id)}",
             f"restored: {'true' if m['is_restored'] else 'false'}",

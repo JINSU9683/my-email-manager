@@ -350,7 +350,7 @@ class QaReader:
                 continue
             people = self.conn.execute(
                 "SELECT kind,name,address FROM recipient"
-                " WHERE mail_id=? AND kind IN ('to','cc') ORDER BY seq",
+                " WHERE mail_id=? AND kind IN ('to','cc','bcc') ORDER BY seq",
                 (mid,),
             ).fetchall()
             files = self.conn.execute(
@@ -361,6 +361,7 @@ class QaReader:
             result[mid] = MailDetails(
                 to=tuple((r["name"], r["address"]) for r in people if r["kind"] == "to"),
                 cc=tuple((r["name"], r["address"]) for r in people if r["kind"] == "cc"),
+                bcc=tuple((r["name"], r["address"]) for r in people if r["kind"] == "bcc"),
                 attachments=tuple(r["filename"] for r in files),
             )
         return result
@@ -793,7 +794,7 @@ class QaReader:
             text = "\n\n".join(filter(None, (new_body.rstrip(), f"{QUOTE_LABEL}\n{quotes}")))
         return MailText(
             rows[0],
-            recipients(self.conn, mail_id),
+            recipients(self.conn, mail_id, bcc=True),
             text,
             self._files(mail_id),
             new_body=new_body if quotes else None,
