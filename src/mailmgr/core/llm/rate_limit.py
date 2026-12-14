@@ -29,6 +29,10 @@ class RateLimited(KeepsRuns, RuntimeError):
     """대화형 시간 예산 안에 요청 자리가 나지 않는다. 입력·서버 오류 내용을 담지 않는다."""
 
 
+class WaitDeadline(RateLimited):
+    """보내기 전 기다리는 동안 호출 마감에 닿았다. 서버가 거부한 것이 아니다."""
+
+
 class TestStopped(RuntimeError):
     """연결 시험 대기 중 중지됨."""
 
@@ -193,6 +197,13 @@ class RateLimiter:
             spans = self._server_spans if thread is None else self._thread_server_spans.get(thread, [])
             return sum(max(0.0, min(end, now) - start) for start, end in spans if start < now)
 
+    def _add_server_span(self, start: float, end: float, owner: Thread) -> None:
+        """서버 대기 구간을 공용·스레드별 누적에 더한다. 호출자가 _guard를 잡고 있어야 한다."""
+        self._server_spans = self._merge_server_span(self._server_spans, start, end)
+        self._thread_server_spans[owner] = self._merge_server_span(
+            self._thread_server_spans.get(owner, []), start, end
+        )
+
     @staticmethod
     def _merge_server_span(
         spans: list[tuple[float, float]], start: float, end: float
@@ -225,12 +236,7 @@ class RateLimiter:
                     delay = max(0.0, state.sent[0] + self.window - now) if state.sent else self.window
             state.blocked_until = max(state.blocked_until, now + delay)
             if sent_at is not None:
-                end = now + delay
-                owner = server_wait_thread or current_thread()
-                self._server_spans = self._merge_server_span(self._server_spans, sent_at, end)
-                self._thread_server_spans[owner] = self._merge_server_span(
-                    self._thread_server_spans.get(owner, []), sent_at, end
-                )
+                self._add_server_span(sent_at, now + delay, server_wait_thread or current_thread())
 
     def call[T](
         self,
@@ -279,14 +285,23 @@ class RateLimiter:
                         # 서버 대기는 마감을 미루므로 우리 창의 대기만 마감과 비교한다.
                         own = self._window_delay(state, rpm, now) if server_wait else delay
                         if end is not None and (now >= end or now + own >= end):
-                            raise RateLimited("요청 한도")
+                            raise WaitDeadline("요청 한도")
                         if delay <= 0 and not stopping:
                             state.sent.append(now)
                             break
+                        blocked_until = state.blocked_until
                     report(delay)
                     started = self.clock()
                     self.sleep(min(POLL_SECONDS, delay) if delay > 0 else POLL_SECONDS)
-                    stats.waited_seconds += max(0.0, self.clock() - started)
+                    ended = self.clock()
+                    stats.waited_seconds += max(0.0, ended - started)
+                    if server_wait and blocked_until > started:
+                        # 어느 호출이 받은 429든 연결이 막힌 동안 함께 기다린 시간은 서버 대기다.
+                        # 우리 RPM 창 대기는 넣지 않으므로 막힌 시각과 겹친 만큼만 센다.
+                        with self._guard:
+                            self._add_server_span(
+                                started, min(ended, blocked_until), server_wait_thread or current_thread()
+                            )
                 report(None)
                 # 다른 스레드가 기다리는 동안 중지됐으면 전송하지 않는다.
                 if stopped():

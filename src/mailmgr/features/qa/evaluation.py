@@ -31,7 +31,7 @@ from mailmgr.features.qa.evaluation_text import judge_json, normalize, strip_cit
 from mailmgr.features.qa.events import upgrade_explore_trace
 from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import TokenUsage
-from mailmgr.features.qa.runner import error_code, failure_of, tokens_of, trace_path_of
+from mailmgr.features.qa.runner import error_code, failure_of, failure_outside, tokens_of, trace_path_of
 from mailmgr.features.qa.summary_scoring import (
     ANSWER_KINDS,
     SUMMARY_KINDS,
@@ -1303,8 +1303,8 @@ def answer_question(
             **_token_score(tokens),
         )
         row = dict(id=q.id, type=q.type, turns=turns, error=error_code(exc), score=score)
-        if (failure := failure_of(exc)) is not None:
-            row["failure"] = failure
+        # 러너가 원인을 붙이지 못한 예외(평가 후처리 등)도 종류·위치를 남긴다.
+        row["failure"] = failure if (failure := failure_of(exc)) is not None else failure_outside(exc)
         if (path := trace_path_of(exc)) is not None:
             row["trace"] = path
         judged = False

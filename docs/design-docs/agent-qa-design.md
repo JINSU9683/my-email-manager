@@ -1543,9 +1543,9 @@ span 번호는 실행 사건과 같은 키를 쓴다.
 #### 실패 코드
 
 - 턴의 `error`(일반 화면 한 줄 문구의 열쇠)는 지금 9개 그대로다. 실패 원인은 새 `failure` 객체에 둔다: `{code, error, stage, span, last_ok_span, cause, exception, causes, http_status, at}`.
-  - `code`(고정 목록, 예외 클래스 이름은 코드에 넣지 않는다): `model.connection`(전송·소켓·연결 시간 초과), `model.http_5xx`, `model.http_4xx`(429 제외), `model.rate_limited`, `model.call_timeout`(남은 예산으로 줄인 호출 시간이 끝남), `model.invalid_response`(형식 오류·빈 응답·스트림 끊김), `model.output_limit`, `model.context_overflow`, `model.tools_unsupported`, `verify.connection`, `verify.model_failed`, `verify.timeout`, `verify.too_long`, `verify.unknown`, `turn.time_limit`(전체 실행 시간 한도), `turn.source_gone`, `turn.interrupted`, `compact.failed`, `tool.exception`(도구 실행 예외가 턴까지 올라옴), `internal.exception`.
+  - `code`(고정 목록, 예외 클래스 이름은 코드에 넣지 않는다): `model.connection`(전송·소켓·연결 시간 초과), `model.http_5xx`, `model.http_4xx`(429 제외), `model.rate_limited`(서버 429로 다시 보내기를 다 씀), `model.call_timeout`(남은 예산으로 줄인 호출 시간이 끝남. 보내기 전 한도 대기 중 마감에 닿은 경우도 포함한다. 다른 칸의 429로 연결이 막힌 동안의 대기는 서버 대기라 예산에서 빠진다. [LLM 게이트웨이](llm-gateway-design.md)), `model.invalid_response`(형식 오류·빈 응답·스트림 끊김), `model.output_limit`, `model.context_overflow`, `model.tools_unsupported`, `verify.connection`, `verify.model_failed`, `verify.timeout`, `verify.too_long`, `verify.unknown`, `turn.time_limit`(전체 실행 시간 한도), `turn.source_gone`, `turn.interrupted`, `compact.failed`, `tool.exception`(도구 실행 예외가 턴까지 올라옴), `internal.exception`.
   - `stage`: 실패한 모델 호출의 단계(없으면 null). `span`: 실패한 호출, `last_ok_span`: 마지막으로 끝난 호출. `cause`: 짧은 고정 문구(`HTTP 504`, 예외 종류, 게이트웨이의 정해진 형식 오류 문구). 질문·메일 글과 예외 메시지는 넣지 않는다. `at`: 지금 서버 로그와 같은 파일:줄 함수 요약.
-- 남는 곳: `qa_turn.failure`(JSON), 실행 사건 `end`의 `failure`, 턴 응답의 `failure`, 답변 평가 보고서 실패 줄의 `failure`(기록을 남겼으면 `trace` 파일 경로), 서버 로그 `qa_turn_failed` 줄의 `code`·`stage`·`span`.
+- 남는 곳: `qa_turn.failure`(JSON), 실행 사건 `end`의 `failure`, 턴 응답의 `failure`, 답변 평가 보고서 실패 줄의 `failure`(기록을 남겼으면 `trace` 파일 경로), 서버 로그 `qa_turn_failed` 줄의 `code`·`stage`·`span`. 평가 문항이 마무리 여유까지 지나 강제 종료 타이머에 멈추면, 중지가 아니라 `timeout`(`turn.time_limit`, 멈춘 자리를 `at`에)으로 남기고 상세 기록도 실패로 남긴다. 러너 밖(평가 후처리 등)에서 난 예외도 실패 줄에 `failure`(예외 종류·감싼 종류·위치, 메시지 없음)를 붙인다. 근거(2026-12-14): lc1214에서 300초 예산에 60초 여유를 더한 시간을 넘긴 문항 4건이 `internal`로만 남고 `failure`·`trace`가 없었다. 원인은 이 경로가 사용자 중지와 같게 처리된 것이었다.
 
 #### API
 

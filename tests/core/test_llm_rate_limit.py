@@ -434,3 +434,52 @@ def test_rate_wait_log_contains_only_numbers(caplog: pytest.LogCaptureFixture) -
     value = json.loads(SafeFormatter().format(record))
     assert value["waited_seconds"] == 1 and value["http_429_count"] == 1
     assert "must-not-log" not in str(value) and "exception" not in value
+
+
+def test_server_wait_counts_other_callers_429_block_as_server_wait() -> None:
+    """다른 칸이 받은 429로 연결이 막힌 동안 함께 기다린 시간도 기다린 칸의 서버 대기다(2026-12-14)."""
+    clock = Clock()
+    limiter = clock.limiter()
+    key = ("config", "c")
+    other = threading.Thread(target=lambda: None)
+    mine = threading.Thread(target=lambda: None)
+
+    def blocked(_: float | None) -> str:
+        raise TooMany("30")
+
+    # 다른 칸: 429를 받아 연결 전체를 30초 막고, 그 칸은 그대로 포기한다.
+    with pytest.raises(RateLimited):
+        limiter.call(key, None, blocked, deadline=clock.now + 8, server_wait_thread=other)
+    remaining: list[float | None] = []
+
+    def send(left: float | None) -> str:
+        remaining.append(left)
+        return "ok"
+
+    # 이 칸: 마감 10초인데 막힘이 30초다. 막힌 30초는 서버 대기라 마감이 그만큼 밀린다.
+    assert (
+        limiter.call(key, None, send, deadline=clock.now + 10, server_wait=True, server_wait_thread=mine)
+        == "ok"
+    )
+    assert clock.now == pytest.approx(30)
+    assert remaining == pytest.approx([10], abs=0.2)
+    assert limiter.server_delay(thread=mine) == pytest.approx(30, abs=0.2)
+    assert limiter.server_delay(thread=other) == 0
+
+
+def test_server_wait_own_window_deadline_ends_as_budget_exhausted(tmp_path: Path) -> None:
+    """우리 RPM 창 대기는 예산을 깎고, 보내기 전에 마감에 닿으면 남은 예산이 끝난 호출로 끝난다."""
+    from mailmgr.core.llm.gateway import BudgetExhausted
+
+    clock = Clock()
+    factory = Factory(clock)
+    gw = gateway(tmp_path, clock, 1, factory)
+    with closing(open_store(tmp_path)) as store:
+        gw.invoke(store.writer, "query_rewrite", [])
+        with pytest.raises(BudgetExhausted):
+            gw.invoke(store.writer, "query_rewrite", [], wait_limit=8, server_wait=True)
+        assert len(factory.sent) == 1
+        # 서버 대기를 기다리지 않는 호출은 지금처럼 요청 한도로 생략한다.
+        with pytest.raises(RateLimited) as plain:
+            gw.invoke(store.writer, "query_rewrite", [], wait_limit=8)
+        assert not isinstance(plain.value, BudgetExhausted)
