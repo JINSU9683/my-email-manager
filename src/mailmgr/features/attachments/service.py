@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -24,6 +25,7 @@ from mailmgr.core.events import (
     unfinished,
     unfinished_ids,
 )
+from mailmgr.core.file_skip import EMPTY_SKIP, SkipRule
 from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, JobInterrupted, call_with_stop
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.attachments.adapters.extract import EXTRACTOR_VERSION, Extracted, extract
@@ -101,13 +103,22 @@ class Extractor:
         state: MailState,
         *,
         users: dict[str, list[int]] | None = None,
+        skip: SkipRule = EMPTY_SKIP,
+        skipped: frozenset[str] | None = None,
     ) -> None:
         self.conn = conn
         self.blobs = blobs
         self.state = state
         self.users = users
+        self.skip = skip
+        self._skipped = skipped
         # 쓰기 트랜잭션 밖에서 미리 읽은 문서 텍스트: (해시, 파일 이름, MIME) → 추출 결과
         self.ready: dict[tuple[str, str | None, str | None], Extracted] = {}
+
+    def _skipped_hashes(self) -> frozenset[str]:
+        if self._skipped is None:
+            self._skipped = self.skip.skipped_hashes(self.conn)
+        return self._skipped
 
     def prepare_mail(
         self, mail_id: int, stop_requested: Callable[[], bool], grace: float = STOP_GRACE_SECONDS
@@ -115,9 +126,12 @@ class Extractor:
         """process_mail이 읽을 문서를 미리 추출한다(읽기 연결). 파일 하나마다 멈춤 요청을 확인한다."""
         if self.state(self.conn, mail_id) not in ELIGIBLE:
             return
+        skipped = self._skipped_hashes()
         for ref in mail_blobs(self.conn, mail_id):
             if stop_requested():
                 raise JobInterrupted()
+            if ref.blob_hash in skipped:
+                continue
             key = (ref.blob_hash, ref.filename, ref.mime)
             if key in self.ready:
                 continue
@@ -143,8 +157,11 @@ class Extractor:
         """새로 처리한 해시 수."""
         if self.state(self.conn, mail_id) not in ELIGIBLE:
             return 0
+        skipped = self._skipped_hashes()
         done = 0
         for ref in mail_blobs(self.conn, mail_id):
+            if ref.blob_hash in skipped:
+                continue
             # MIME·확장자가 이미지라고 해도 Office/PDF 서명이 있으면 문서로 읽는다.
             if ref.kind == "image":
                 data = self.blobs.read(ref.blob_hash)
@@ -216,8 +233,43 @@ UPGRADE_SCOPE = (
 )
 
 
-def extraction_pending() -> tuple[str, tuple[Any, ...]]:
+def extraction_pending(
+    skip: SkipRule | None = None,
+    *,
+    conn: sqlite3.Connection | None = None,
+    skipped: Collection[str] | None = None,
+) -> tuple[str, tuple[Any, ...]]:
     receipt, args = unfinished(EXTRACT, {MAIL_TRIAGED}, str(EXTRACTOR_VERSION))
+    skip_set: frozenset[str] = frozenset()
+    if skipped is not None:
+        skip_set = frozenset(skipped)
+    elif skip is not None and skip.extensions and conn is not None:
+        skip_set = skip.skipped_hashes(conn)
+
+    if skip_set:
+        return (
+            "EXISTS (SELECT 1 FROM (SELECT blob_hash FROM body_image WHERE mail_id=m.id UNION"  # noqa: S608
+            " SELECT blob_hash FROM attachment WHERE mail_id=m.id AND is_inline=0 AND blob_hash IS NOT NULL)"
+            " refs WHERE NOT EXISTS (SELECT 1 FROM image i WHERE i.blob_hash=refs.blob_hash)"
+            " AND NOT EXISTS (SELECT 1 FROM attachment_text t WHERE t.blob_hash=refs.blob_hash"
+            " AND t.extractor_version>=?)"
+            " AND refs.blob_hash NOT IN (SELECT value FROM json_each(?))) AND (" + receipt + ")",
+            (EXTRACTOR_VERSION, json.dumps(sorted(skip_set)), *args),
+        )
+    if skip is not None and skip.extensions and conn is None and skipped is None:
+        # conn 없이 SkipRule만 넘긴 호출자를 위한 이름 확장자 SQL 대체
+        exts = sorted(skip.extensions)
+        name_checks = " OR ".join("lower(a.filename) LIKE ?" for _ in exts)
+        like_args = tuple(f"%.{ext}" for ext in exts)
+        return (
+            "EXISTS (SELECT 1 FROM (SELECT blob_hash FROM body_image WHERE mail_id=m.id UNION"  # noqa: S608
+            " SELECT a.blob_hash FROM attachment a WHERE a.mail_id=m.id AND a.is_inline=0"
+            f" AND a.blob_hash IS NOT NULL AND NOT (a.filename IS NOT NULL AND ({name_checks}))) refs"
+            " WHERE NOT EXISTS (SELECT 1 FROM image i WHERE i.blob_hash=refs.blob_hash)"
+            " AND NOT EXISTS (SELECT 1 FROM attachment_text t WHERE t.blob_hash=refs.blob_hash"
+            " AND t.extractor_version>=?)) AND (" + receipt + ")",
+            (*like_args, EXTRACTOR_VERSION, *args),
+        )
     return (
         "EXISTS (SELECT 1 FROM (SELECT blob_hash FROM body_image WHERE mail_id=m.id UNION"  # noqa: S608
         " SELECT blob_hash FROM attachment WHERE mail_id=m.id AND is_inline=0 AND blob_hash IS NOT NULL) refs"
@@ -240,19 +292,38 @@ class ExtractJob:
         batch_size: int = 100,
         *,
         stop_grace: float = STOP_GRACE_SECONDS,
+        skip: SkipRule | Callable[[], SkipRule] = EMPTY_SKIP,
     ) -> None:
         self.blobs = blobs
         self.mail_state = mail_state
         self.batch_size = batch_size
         self.stop_grace = stop_grace
+        self._skip_source = skip
+        self._skipped: frozenset[str] | None = None
+        self._rule: SkipRule | None = None
         self._extractor: Extractor | None = None
         self._upgrade_done = False
+        self._reopened_done = False
 
     def finish(self) -> None:
         self._extractor = None
+        self._skipped = None
+        self._rule = None
         self._upgrade_done = False
+        self._reopened_done = False
+
+    def _snapshot_skip(self, conn: sqlite3.Connection) -> tuple[SkipRule, frozenset[str]]:
+        if self._rule is None or self._skipped is None:
+            self._rule = self._skip_source() if callable(self._skip_source) else self._skip_source
+            self._skipped = self._rule.skipped_hashes(conn)
+        return self._rule, self._skipped
+
+    def _pending(self, conn: sqlite3.Connection) -> tuple[str, tuple[Any, ...]]:
+        _, skipped = self._snapshot_skip(conn)
+        return extraction_pending(skipped=skipped)
 
     def _handler(self, conn: sqlite3.Connection) -> Extractor:
+        rule, skipped = self._snapshot_skip(conn)
         if self._extractor is None:
             # 수집 표는 단계 실행 동안 고정된다. 새 해시마다 첨부 전체를 다시 훑지 않는다.
             users: dict[str, list[int]] = {}
@@ -261,39 +332,72 @@ class ExtractJob:
                 " SELECT mail_id,blob_hash FROM body_image ORDER BY mail_id"
             ):
                 users.setdefault(digest, []).append(mid)
-            self._extractor = Extractor(conn, self.blobs, self.mail_state, users=users)
+            self._extractor = Extractor(
+                conn, self.blobs, self.mail_state, users=users, skip=rule, skipped=skipped
+            )
         self._extractor.conn = conn
         return self._extractor
+
+    def _reopened(self, conn: sqlite3.Connection, cursor: Any | None) -> list[int]:
+        """다시 허용된 확장자 등 완료 기록이 열린 대상 메일을 찾는다."""
+        has_status = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='mail_status'"
+            ).fetchone()
+            is not None
+        )
+        if not has_status:
+            return []
+        predicate, args = self._pending(conn)
+        after = int((cursor or {}).get("reopened", 0)) if isinstance(cursor, dict) else 0
+        return [
+            int(row[0])
+            for row in conn.execute(
+                "SELECT m.id FROM mail m JOIN mail_status s ON s.mail_id=m.id"  # noqa: S608
+                " WHERE s.state IN ('indexed','record_only') AND m.id>? AND ("
+                + predicate
+                + ") ORDER BY m.id LIMIT ?",
+                (after, *args, self.batch_size),
+            )
+        ]
 
     def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
         """이번 묶음 메일의 문서를 쓰기 트랜잭션 밖에서 미리 추출한다. 고르는 규칙은 run_batch와 같다."""
         extractor = self._handler(ctx.conn)
         extractor.ready.clear()
+        pending = self._pending(ctx.conn)
         if "mail_ids" in ctx.params and not ctx.params.get("retry_failed"):
-            targets = unfinished_ids(ctx.conn, extraction_pending(), ctx.params["mail_ids"], self.batch_size)
+            targets = unfinished_ids(ctx.conn, pending, ctx.params["mail_ids"], self.batch_size)
         elif ctx.params.get("retry_failed"):
             refs = ctx.failed_items("attachments.extract", str(cursor or ""), self.batch_size)
             targets = [int(ref.split(":")[1]) for ref in refs]
         else:
             targets = [] if self._upgrade_done else [int(row[0]) for row in self._upgrades(ctx.conn, cursor)]
+            if not targets and not self._reopened_done:
+                targets = self._reopened(ctx.conn, cursor)
             if not targets:
                 page = fetch(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}, limit=self.batch_size)
                 targets = [
                     mid
                     for mid in dict.fromkeys(int(e.payload["mail_id"]) for e in page.events)
-                    if unfinished_ids(ctx.conn, extraction_pending(), [mid])
+                    if unfinished_ids(ctx.conn, pending, [mid])
                 ]
         for mid in targets:
             extractor.prepare_mail(mid, ctx.stop_requested, self.stop_grace)
 
     def _upgrades(self, conn: sqlite3.Connection, cursor: Any | None) -> list[sqlite3.Row]:
+        _, skipped = self._snapshot_skip(conn)
+        after = int((cursor or {}).get("upgrade", 0)) if isinstance(cursor, dict) else 0
+        if skipped:
+            return conn.execute(
+                "SELECT DISTINCT a.mail_id"  # noqa: S608
+                + UPGRADE_SCOPE
+                + " AND a.blob_hash NOT IN (SELECT value FROM json_each(?)) ORDER BY a.mail_id LIMIT ?",
+                (EXTRACTOR_VERSION, after, json.dumps(sorted(skipped)), self.batch_size),
+            ).fetchall()
         return conn.execute(
             "SELECT DISTINCT a.mail_id" + UPGRADE_SCOPE + " ORDER BY a.mail_id LIMIT ?",
-            (
-                EXTRACTOR_VERSION,
-                int((cursor or {}).get("upgrade", 0)) if isinstance(cursor, dict) else 0,
-                self.batch_size,
-            ),
+            (EXTRACTOR_VERSION, after, self.batch_size),
         ).fetchall()
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
@@ -304,13 +408,14 @@ class ExtractJob:
                 self._extractor.ready.clear()
 
     def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        pending = self._pending(ctx.conn)
         if "mail_ids" in ctx.params and not ctx.params.get("retry_failed"):
             ids = ctx.params["mail_ids"]
-            targets = unfinished_ids(ctx.conn, extraction_pending(), ids, self.batch_size)
+            targets = unfinished_ids(ctx.conn, pending, ids, self.batch_size)
             for mid in targets:
                 ctx.isolate(EXTRACT, f"mail:{mid}", partial(self._handler(ctx.conn).process_mail, mid))
             mark_done(ctx.conn, EXTRACT, targets, {MAIL_TRIAGED}, str(EXTRACTOR_VERSION))
-            remaining = len(unfinished_ids(ctx.conn, extraction_pending(), ids))
+            remaining = len(unfinished_ids(ctx.conn, pending, ids))
             return BatchResult(None, len(targets), remaining == 0, remaining=remaining)
         if ctx.params.get("retry_failed"):
             refs = ctx.failed_items("attachments.extract", str(cursor or ""), self.batch_size)
@@ -329,11 +434,22 @@ class ExtractJob:
         if old:
             for row in old:
                 ctx.isolate(EXTRACT, f"mail:{row[0]}", partial(self._handler(ctx.conn).process_mail, row[0]))
-            remaining = int(
-                ctx.conn.execute(
-                    "SELECT COUNT(DISTINCT a.mail_id)" + UPGRADE_SCOPE, (EXTRACTOR_VERSION, old[-1][0])
-                ).fetchone()[0]
-            )
+            _, skipped = self._snapshot_skip(ctx.conn)
+            if skipped:
+                remaining = int(
+                    ctx.conn.execute(
+                        "SELECT COUNT(DISTINCT a.mail_id)"  # noqa: S608
+                        + UPGRADE_SCOPE
+                        + " AND a.blob_hash NOT IN (SELECT value FROM json_each(?))",
+                        (EXTRACTOR_VERSION, old[-1][0], json.dumps(sorted(skipped))),
+                    ).fetchone()[0]
+                )
+            else:
+                remaining = int(
+                    ctx.conn.execute(
+                        "SELECT COUNT(DISTINCT a.mail_id)" + UPGRADE_SCOPE, (EXTRACTOR_VERSION, old[-1][0])
+                    ).fetchone()[0]
+                )
             return BatchResult(
                 {"upgrade": old[-1][0]},
                 len(old),
@@ -341,10 +457,22 @@ class ExtractJob:
                 remaining=remaining + pending_count(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}),
             )
         self._upgrade_done = True
+        reopened = [] if self._reopened_done else self._reopened(ctx.conn, cursor)
+        if reopened:
+            for mid in reopened:
+                ctx.isolate(EXTRACT, f"mail:{mid}", partial(self._handler(ctx.conn).process_mail, mid))
+            mark_done(ctx.conn, EXTRACT, reopened, {MAIL_TRIAGED}, str(EXTRACTOR_VERSION))
+            return BatchResult(
+                {"reopened": reopened[-1]},
+                len(reopened),
+                False,
+                remaining=pending_count(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}),
+            )
+        self._reopened_done = True
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}, limit=self.batch_size)
         for mid in dict.fromkeys(int(e.payload["mail_id"]) for e in page.events):
-            if not unfinished_ids(ctx.conn, extraction_pending(), [mid]):
+            if not unfinished_ids(ctx.conn, pending, [mid]):
                 continue
             ctx.isolate(
                 "attachments.extract", f"mail:{mid}", partial(self._handler(ctx.conn).process_mail, mid)

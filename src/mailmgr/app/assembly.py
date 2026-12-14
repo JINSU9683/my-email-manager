@@ -22,6 +22,7 @@ from mailmgr.app.viewer_settings import viewer_settings
 from mailmgr.core.config import ConfigStore, config_store, default_config_store
 from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.core.embedding import check_model
+from mailmgr.core.file_skip import skip_rule
 from mailmgr.core.jobs import JobHandler
 from mailmgr.core.llm import (
     LLM_MIGRATIONS,
@@ -285,6 +286,21 @@ def handlers(
         " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (json.dumps(office_snapshot),),
     )
+    skip_snapshot = skip_rule(store.config)
+    previous_skip_row = store.writer.execute(
+        "SELECT value FROM setting WHERE key='attachments.skip_last'"
+    ).fetchone()
+    previous_skip = set(json.loads(previous_skip_row[0])) if previous_skip_row else set()
+    if previous_skip - skip_snapshot.extensions:
+        # 다시 허용된 확장자가 있으면 추출·Office 대기를 다시 연다.
+        store.writer.execute(
+            "DELETE FROM job_mail_done WHERE stage IN ('attachments.extract', 'attachments.office')"
+        )
+    store.writer.execute(
+        "INSERT INTO setting VALUES('attachments.skip_last',?)"
+        " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (json.dumps(sorted(skip_snapshot.extensions)),),
+    )
     if runtime is None:
         runtime = _standalone_runtimes.get(store)
         if runtime is None:
@@ -334,7 +350,7 @@ def handlers(
             config=store.config,
             parallel=lambda: load_parallel(store.config),
         ),
-        EXTRACT: ExtractJob(store.blobs, current_state, batch_size=1),
+        EXTRACT: ExtractJob(store.blobs, current_state, batch_size=1, skip=skip_snapshot),
         LINEAGE: LineageJob(current_state),
         OFFICE: OfficeJob(
             store.blobs,
@@ -342,6 +358,7 @@ def handlers(
             ComOfficeReader(),
             settings.data_dir,
             lambda _conn: office_snapshot,
+            skip=skip_snapshot,
         ),
         FILES: FilesJob(
             store.blobs,

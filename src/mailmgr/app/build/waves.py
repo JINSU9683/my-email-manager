@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Sequence
 from typing import Any
 
+from mailmgr.core.file_skip import SkipRule
 from mailmgr.core.store.quote_links import eligible_since
 from mailmgr.features.attachments.office import office_pending
 from mailmgr.features.attachments.service import extraction_pending
@@ -15,17 +16,19 @@ from mailmgr.features.search.service import indexing_cleanup, indexing_pending
 from mailmgr.features.triage.service import triage_pending
 
 
-def _scope(mail_ids: Sequence[int] | None = None, cutoff: str | None = None) -> tuple[str, tuple[Any, ...]]:
-    normalize, triage, *downstream = [
-        f()
-        for f in (
-            normalization_pending,
-            triage_pending,
-            extraction_pending,
-            office_pending,
-            rendering_pending,
-            indexing_pending,
-        )
+def _scope(
+    mail_ids: Sequence[int] | None = None,
+    cutoff: str | None = None,
+    *,
+    skipped: frozenset[str] | None = None,
+) -> tuple[str, tuple[Any, ...]]:
+    normalize = normalization_pending()
+    triage = triage_pending()
+    downstream = [
+        extraction_pending(skipped=skipped),
+        office_pending(skipped=skipped),
+        rendering_pending(),
+        indexing_pending(),
     ]
     condition = "(" + normalize[0] + ") OR (" + triage[0] + ") OR (s.state!='excluded' AND ("
     condition += " OR ".join("(" + predicate + ")" for predicate, _ in downstream) + "))"
@@ -57,10 +60,17 @@ def _eligible_restored_ids(conn: sqlite3.Connection, cutoff: str) -> set[int]:
     return {int(row[0]) for row in conn.execute(eligible_since("?"), (cutoff,))}
 
 
-def pending_pipeline(conn: sqlite3.Connection, limit: int, cutoff: str | None = None) -> list[int]:
+def pending_pipeline(
+    conn: sqlite3.Connection,
+    limit: int,
+    cutoff: str | None = None,
+    *,
+    skip: SkipRule | None = None,
+) -> list[int]:
     if limit <= 0:
         return []
-    scope, args = _scope(cutoff=cutoff)
+    skipped = skip.skipped_hashes(conn) if skip is not None and skip.extensions else None
+    scope, args = _scope(cutoff=cutoff, skipped=skipped)
     if cutoff is None:
         return [
             int(r[0])
@@ -92,11 +102,16 @@ def pending_pipeline(conn: sqlite3.Connection, limit: int, cutoff: str | None = 
 
 
 def pending_pipeline_count(
-    conn: sqlite3.Connection, mail_ids: Sequence[int] | None = None, cutoff: str | None = None
+    conn: sqlite3.Connection,
+    mail_ids: Sequence[int] | None = None,
+    cutoff: str | None = None,
+    *,
+    skip: SkipRule | None = None,
 ) -> int:
     if mail_ids is not None and not mail_ids:
         return 0
-    scope, args = _scope(mail_ids, cutoff)
+    skipped = skip.skipped_hashes(conn) if skip is not None and skip.extensions else None
+    scope, args = _scope(mail_ids, cutoff, skipped=skipped)
     if cutoff is None:
         return int(conn.execute("SELECT COUNT(*)" + scope, args).fetchone()[0])
     real_count = 0

@@ -163,6 +163,9 @@ class SkipRule:
         return frozenset(seen - keep)
 
 
+EMPTY_SKIP = SkipRule()
+
+
 def skip_rule(config: ConfigStore) -> SkipRule:
     """설정에서 확장자 거르기 규칙을 읽는다."""
     raw = config.get(SKIP_SETTING)

@@ -662,8 +662,19 @@ def recent_build_errors(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def office_pending(store: ReadStore) -> int:
+    skipped = skip_rule(store.config).skipped_hashes(store.writer)
+    if not skipped:
+        return int(
+            store.writer.execute(
+                "SELECT COUNT(*) FROM attachment_text WHERE status='needs_office'"
+            ).fetchone()[0]
+        )
     return int(
-        store.writer.execute("SELECT COUNT(*) FROM attachment_text WHERE status='needs_office'").fetchone()[0]
+        store.writer.execute(
+            "SELECT COUNT(*) FROM attachment_text WHERE status='needs_office'"
+            " AND blob_hash NOT IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(skipped)),),
+        ).fetchone()[0]
     )
 
 
@@ -1414,15 +1425,17 @@ def make_router(
                 " WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, id DESC LIMIT 20"
             ).fetchall()
 
+            skip = skip_rule(read_store.config)
+
             def count_pending(mail_ids: Sequence[int] | None, cutoff: str | None) -> int:
                 scope = tuple(mail_ids) if mail_ids is not None else None
                 return summary_cache.get_or_compute(
                     stamp,
-                    ("pending_pipeline_count", cutoff, scope),
+                    ("pending_pipeline_count", cutoff, scope, tuple(sorted(skip.extensions))),
                     lambda: (
-                        pending_pipeline_count(conn, cutoff=cutoff)
+                        pending_pipeline_count(conn, cutoff=cutoff, skip=skip)
                         if mail_ids is None
-                        else pending_pipeline_count(conn, mail_ids, cutoff)
+                        else pending_pipeline_count(conn, mail_ids, cutoff, skip=skip)
                     ),
                 )
 

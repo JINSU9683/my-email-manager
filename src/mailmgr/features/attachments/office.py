@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from functools import partial
 from pathlib import Path
 from time import sleep
 from typing import Any
 
 from mailmgr.core.events import ATTACHMENT_TEXT_READY, mark_done, unfinished
+from mailmgr.core.file_skip import EMPTY_SKIP, SkipRule
 from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.attachments.adapters.sniff import extension
@@ -25,8 +27,35 @@ MAX_BYTES = 50 * 1024**2
 PENDING_SCOPE = " FROM attachment_text WHERE status='needs_office' AND blob_hash>?"
 
 
-def office_pending() -> tuple[str, tuple[Any, ...]]:
+def office_pending(
+    skip: SkipRule | None = None,
+    *,
+    conn: sqlite3.Connection | None = None,
+    skipped: Collection[str] | None = None,
+) -> tuple[str, tuple[Any, ...]]:
     receipt, args = unfinished(OFFICE, {ATTACHMENT_TEXT_READY})
+    skip_set: frozenset[str] = frozenset()
+    if skipped is not None:
+        skip_set = frozenset(skipped)
+    elif skip is not None and skip.extensions and conn is not None:
+        skip_set = skip.skipped_hashes(conn)
+    if skip_set:
+        return (
+            "EXISTS (SELECT 1 FROM attachment a JOIN attachment_text t ON t.blob_hash=a.blob_hash"  # noqa: S608
+            " WHERE a.mail_id=m.id AND t.status='needs_office'"
+            " AND a.blob_hash NOT IN (SELECT value FROM json_each(?))) AND (" + receipt + ")",
+            (json.dumps(sorted(skip_set)), *args),
+        )
+    if skip is not None and skip.extensions and conn is None and skipped is None:
+        exts = sorted(skip.extensions)
+        name_checks = " OR ".join("lower(a.filename) LIKE ?" for _ in exts)
+        like_args = tuple(f"%.{ext}" for ext in exts)
+        return (
+            "EXISTS (SELECT 1 FROM attachment a JOIN attachment_text t ON t.blob_hash=a.blob_hash"  # noqa: S608
+            " WHERE a.mail_id=m.id AND t.status='needs_office'"
+            f" AND NOT (a.filename IS NOT NULL AND ({name_checks}))) AND (" + receipt + ")",
+            (*like_args, *args),
+        )
     return (
         "EXISTS (SELECT 1 FROM attachment a JOIN attachment_text t ON t.blob_hash=a.blob_hash"  # noqa: S608
         " WHERE a.mail_id=m.id AND t.status='needs_office') AND (" + receipt + ")",
@@ -79,12 +108,27 @@ class OfficeJob:
         timeout: float = 120,
         max_bytes: int = MAX_BYTES,
         wait: Callable[[float], None] = sleep,
+        skip: SkipRule | Callable[[], SkipRule] = EMPTY_SKIP,
     ) -> None:
         self.blobs, self.state, self.reader = blobs, state, reader
         self.folder = data_dir / "office-temp"
         self.enabled, self.timeout, self.max_bytes = enabled, timeout, max_bytes
         self.wait = wait
+        self._skip_source = skip
+        self._skipped: frozenset[str] | None = None
         self._prepared: tuple[str, tuple[Extracted | None, str | None]] | None = None
+
+    def _skipped_hashes(self, conn: sqlite3.Connection) -> frozenset[str]:
+        if self._skipped is None:
+            rule = self._skip_source() if callable(self._skip_source) else self._skip_source
+            self._skipped = rule.skipped_hashes(conn)
+        return self._skipped
+
+    def _skip_scope(self, conn: sqlite3.Connection) -> tuple[str, tuple[Any, ...]]:
+        skipped = self._skipped_hashes(conn)
+        if not skipped:
+            return "", ()
+        return " AND blob_hash NOT IN (SELECT value FROM json_each(?))", (json.dumps(sorted(skipped)),)
 
     def _read(self, path: Path, app: str) -> tuple[Extracted | None, str | None]:
         got = None
@@ -116,6 +160,7 @@ class OfficeJob:
 
     def finish(self) -> None:
         self._prepared = None
+        self._skipped = None
 
     def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
         self._prepared = None
@@ -126,20 +171,24 @@ class OfficeJob:
             return
         ids = ctx.params.get("mail_ids")
         scope, args = _scope(ids) if ids is not None else ("", ())
+        skip_sql, skip_args = self._skip_scope(ctx.conn)
+        skipped = self._skipped_hashes(ctx.conn)
         hashes = (
             ctx.failed_items(OFFICE, str(cursor or ""), 1)
             if ctx.params.get("retry_failed")
             else [
                 row[0]
                 for row in ctx.conn.execute(
-                    "SELECT blob_hash" + PENDING_SCOPE + scope + " ORDER BY blob_hash LIMIT 1",
-                    (str(cursor or ""), *args),
+                    "SELECT blob_hash" + PENDING_SCOPE + scope + skip_sql + " ORDER BY blob_hash LIMIT 1",
+                    (str(cursor or ""), *args, *skip_args),
                 )
             ]
         )
         if not hashes:
             return
         digest = hashes[0]
+        if digest in skipped:
+            return
         row = ctx.conn.execute(
             "SELECT detected_type FROM attachment_text WHERE blob_hash=?", (digest,)
         ).fetchone()
@@ -213,6 +262,8 @@ class OfficeJob:
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         ids = ctx.params.get("mail_ids")
         scope, scope_args = _scope(ids) if ids is not None else ("", ())
+        skip_sql, skip_args = self._skip_scope(ctx.conn)
+        skipped = self._skipped_hashes(ctx.conn)
         if not self.enabled(ctx.conn):
             if ids is not None:
                 mark_done(ctx.conn, OFFICE, ids, {ATTACHMENT_TEXT_READY})
@@ -229,8 +280,8 @@ class OfficeJob:
             hashes = [
                 r[0]
                 for r in ctx.conn.execute(
-                    "SELECT blob_hash" + PENDING_SCOPE + scope + " ORDER BY blob_hash LIMIT 1",
-                    (str(cursor or ""), *scope_args),
+                    "SELECT blob_hash" + PENDING_SCOPE + scope + skip_sql + " ORDER BY blob_hash LIMIT 1",
+                    (str(cursor or ""), *scope_args, *skip_args),
                 )
             ]
         if not hashes:
@@ -238,9 +289,13 @@ class OfficeJob:
                 mark_done(ctx.conn, OFFICE, ids, {ATTACHMENT_TEXT_READY})
             return BatchResult(cursor, 0, True, remaining=0)
         digest = hashes[0]
-        row = ctx.conn.execute(
-            "SELECT detected_type FROM attachment_text WHERE blob_hash=?", (digest,)
-        ).fetchone()
+        row = (
+            None
+            if digest in skipped
+            else ctx.conn.execute(
+                "SELECT detected_type FROM attachment_text WHERE blob_hash=?", (digest,)
+            ).fetchone()
+        )
         if row is not None and _eligible_mails(ctx.conn, self.state, digest):
             # 같은 해시의 다른 이름도 살핀다. Office 종류를 모르는 암호화 파일은 대기를 유지한다.
             candidates = [
@@ -259,9 +314,10 @@ class OfficeJob:
             ctx.failed_count(OFFICE, digest)
             if retry
             else int(
-                ctx.conn.execute("SELECT COUNT(*)" + PENDING_SCOPE + scope, (digest, *scope_args)).fetchone()[
-                    0
-                ]
+                ctx.conn.execute(
+                    "SELECT COUNT(*)" + PENDING_SCOPE + scope + skip_sql,
+                    (digest, *scope_args, *skip_args),
+                ).fetchone()[0]
             )
         )
         return BatchResult(digest, 1, False, remaining=remaining)

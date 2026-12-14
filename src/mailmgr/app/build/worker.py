@@ -32,6 +32,7 @@ from mailmgr.app.reset_relink import relink, relink_chat
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import config_store
 from mailmgr.core.config.start_date import load_cutoff
+from mailmgr.core.file_skip import skip_rule
 from mailmgr.core.jobs import GpuLease, JobHandler, JobRunner, JobState
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.ingestion.adapters.outlook_com import connect_outlook
@@ -640,7 +641,9 @@ class BuildWorker:
                         if key not in options.get("wave_mail_ids", {}):
                             size = int(options.get("wave_size", WAVE_SIZES[row["kind"]]))
                             with _snapshot(store) as reader:
-                                picked = pending_pipeline(reader, size, load_cutoff(store.config))
+                                picked = pending_pipeline(
+                                    reader, size, load_cutoff(store.config), skip=skip_rule(store.config)
+                                )
                         with store.batch() as conn:
                             options = _build_options(conn, bid)
                             selected = options.setdefault("wave_mail_ids", {})
@@ -662,7 +665,11 @@ class BuildWorker:
                             step["params"]
                         ) and "wave_total_mails" not in _build_options(store.writer, bid):
                             with _snapshot(store) as reader:
-                                total = pending_pipeline_count(reader, cutoff=load_cutoff(store.config))
+                                total = pending_pipeline_count(
+                                    reader,
+                                    cutoff=load_cutoff(store.config),
+                                    skip=skip_rule(store.config),
+                                )
                             with store.batch() as conn:
                                 options = _build_options(conn, bid)
                                 options["wave_total_mails"] = total
@@ -769,8 +776,11 @@ class BuildWorker:
             return False
         cutoff = load_cutoff(store.config)
         with _snapshot(store) as reader:
+            current_skip = skip_rule(store.config)
             pending = (
-                pending_pipeline_count(reader, cutoff=cutoff) if pending_pipeline(reader, 1, cutoff) else 0
+                pending_pipeline_count(reader, cutoff=cutoff, skip=current_skip)
+                if pending_pipeline(reader, 1, cutoff, skip=current_skip)
+                else 0
             )
         with store.batch() as conn:
             row = conn.execute("SELECT kind,params,created_at FROM build WHERE id=?", (bid,)).fetchone()
