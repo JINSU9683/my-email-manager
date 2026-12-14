@@ -1,3 +1,4 @@
+import { request } from './http'
 import { coreArgument, indexToolActivity, isSubagent, type QaEvent, type QaFailure } from './qa-events'
 
 export type CallRow = {
@@ -15,7 +16,7 @@ export type CallRow = {
   seconds?: number
   input?: unknown
   output?: unknown
-  summary?: unknown
+  summary?: QaEvent['summary']
   raw: unknown
   error?: string
   detail?: boolean
@@ -158,16 +159,33 @@ export function callTree(calls: CallRow[]) {
   return rows
 }
 
+export async function readSpan(id: number, span: string, signal: AbortSignal) {
+  const value = await request<{ span: string; records: TraceRecord[] }>(
+    '/qa/turns/' + id + '/trace/span?id=' + encodeURIComponent(span), undefined, signal)
+  if (value.span !== span || !value.records.length || value.records.some(r => r.span !== span)) throw Error()
+  return value.records
+}
+
+export function spanValues(records: TraceRecord[]) {
+  const r = records.findLast(x => x.kind !== 'error') ?? records[0]
+  const start = records[0]
+  return {
+    input: r.input ?? r.args ?? start.input ?? start.args ?? (r.span === 'turn' ? start : undefined),
+    output: r.output ?? r.result ?? (r.kind === 'check' ? r.message : r.kind === 'end' ? r : undefined),
+    truncated: records.some(x => !!x.truncated),
+    error: errorText(r) ?? errorText(records.findLast(x => x.kind === 'error')),
+  }
+}
+
 export function fullCall(row: CallRow, records: TraceRecord[]): CallRow {
   const r = records.findLast(x => x.kind !== 'error') ?? records[0]
   if (!r) return row
   const start = records[0]
   const seconds = r.seconds ?? row.seconds ?? (r.phase === 'end' && start.phase === 'start' && r.t != null && start.t != null ? r.t - start.t : undefined)
+  const values = spanValues(records)
   return {
-    ...row, detail: true, raw: records, input: r.input ?? r.args ?? start.input ?? start.args ?? (row.span === 'turn' ? start : row.input),
-    output: r.output ?? r.result ?? (r.kind === 'check' ? r.message : r.kind === 'end' ? r : undefined),
+    ...row, ...values, detail: true, raw: records, input: values.input ?? row.input,
     timing: { started_at: r.started_at ?? start.started_at, ended_at: r.ended_at, attempts: r.attempts },
-    truncated: records.some(x => !!x.truncated), status: r.status ?? row.status, seconds,
-    error: errorText(r) ?? row.error,
+    status: r.status ?? row.status, seconds, error: values.error ?? row.error,
   }
 }

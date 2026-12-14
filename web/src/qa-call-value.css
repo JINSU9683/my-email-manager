@@ -1,0 +1,24 @@
+@layer components {
+  .qa-value { font-size: 14px; line-height: 1.68; min-width: 0; overflow-wrap: anywhere; color: var(--foreground); }
+  .qa-call-view > .qa-value { min-height: 140px; overflow: auto; overscroll-behavior: contain; flex: 1; padding: 3px 8px 12px 2px; }
+  .qa-value-fields, .qa-value-list { display: grid; min-width: 0; gap: 10px; grid-template-columns: minmax(0,1fr); }
+  .qa-value-field { min-width: 0; padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--background); }
+  .qa-value-field :is(.qa-value-field, .qa-value-list li) { padding: 5px 0 5px 12px; border: 0; border-left: 2px solid var(--border); border-radius: 0; }
+  .qa-value-field .qa-value-fields { gap: 6px; }
+  .qa-value-key, .qa-value-field summary, .qa-value-index { font-size: 12px; color: var(--primary); font-weight: 600; }
+  .qa-value-key, .qa-value-field[open] > summary { margin-bottom: 5px; }
+  .qa-value-field summary { cursor: pointer; }
+  .qa-value-field :is(code, summary span, .qa-value-key span) { font: 11px var(--font-mono); color: var(--muted-foreground); margin-left: 8px; }
+  .qa-value-list > li { padding: 10px 14px; background: var(--sidebar); border-radius: 10px; min-width: 0; }
+  .qa-value-list button { color: var(--primary); padding: 5px; cursor: pointer; }
+  .qa-value-index { display: block; margin-bottom: 6px; }
+  .qa-value-text { white-space: pre-wrap; }
+  .qa-value-text:is([data-field=command],[data-field=stdout],[data-field=stderr]) { font: 13px/1.7 var(--font-mono); background: var(--muted); border-radius: 8px; padding: 10px; }
+  .qa-value-text:is([data-field=stderr],[data-field=error]) { color: var(--destructive); }
+  .qa-value-note, .qa-value-empty, .qa-inline-notice { font-size: 13px; color: var(--muted-foreground); }
+  .qa-value-note { white-space: pre-wrap; margin-bottom: 8px; }
+  .qa-inline-call { display: grid; gap: 8px; grid-template-columns: minmax(0,1fr); }
+  .qa-inline-call > .qa-value { max-height: min(48vh, 480px); overflow: auto; overscroll-behavior: contain; }
+  .qa-inline-call h5 { font-weight: 600; font-size: 13px; }
+  .qa-call-count { font-size: 12px; color: var(--muted-foreground); }
+}

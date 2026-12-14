@@ -69,6 +69,13 @@ export function ProcessView({ turn, onInspect, traceEnabled, answer, compactions
   const disabledText = [disabledTools.length ? `도구: ${disabledTools.join(', ')}` : '', disabledSkills.length ? `스킬: ${disabledSkills.join(', ')}` : ''].filter(Boolean).join(' · ')
   const events = turn.events ?? turn.process.events ?? []
   const tools = indexToolActivity(events)
+  const ids = new Set<string>()
+  const repeatedIds = new Set<string>()
+  for (const e of events) {
+    if (e.type !== 'tool_start' || !e.id) continue
+    if (ids.has(e.id)) repeatedIds.add(e.id)
+    ids.add(e.id)
+  }
   const started = Date.parse(turn.started_at)
   const elapsed = Math.floor(turn.status === 'running' ? Math.max(0, (now - started) / 1000) : turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? turn.started_at) - started) / 1000))
   const rows: { key: number; content: React.ReactNode }[] = []
@@ -122,6 +129,7 @@ export function ProcessView({ turn, onInspect, traceEnabled, answer, compactions
       const status = skill && end?.status === 'done' && !call?.skill ? 'unknown' : activityStatus(turn.status, call?.skill ?? end ?? call?.result)
       const summary = agent && !call?.result ? recordedAgentSummary(end?.summary) : activitySummary((call?.result ?? end)?.summary, !!call?.result)
       rows.push({ key: event.seq, content: <div className="qa-tool-line"><ToolActivity name={toolLabel(event.name)} status={status} args={args}
+        target={onInspect ? { turn: turn.id, span: event.id && !repeatedIds.has(event.id) ? 't:' + event.id : undefined } : undefined}
         summary={summary} meta={meta}
         onOpen={agent ? click => onOpenAgent(event.seq, click.currentTarget) : undefined} />
         {onInspect && <button className="qa-call-link" aria-label={`${event.name} 입출력 보기`} onClick={click => onInspect(click.currentTarget, event.seq)}>입출력</button>}</div> })

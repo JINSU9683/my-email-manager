@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { Bot, Check, Copy, ListTree, Maximize2, Minimize2, RefreshCw, Search, Terminal, Wrench, X } from 'lucide-react'
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from './components/ui/sheet'
 import { HttpError, request } from './http'
-import { callTree, fullCall, traceCalls, type CallRow, type TraceIndex, type TraceRecord } from './qa-calls'
+import { CallValue } from './qa-call-value'
+import { activitySummary } from './qa-events'
+import { callTree, fullCall, readSpan, traceCalls, type CallRow, type TraceIndex, type TraceRecord } from './qa-calls'
 import type { QaEvent, QaFailure } from './qa-events'
 import './qa-call-panel.css'
 
@@ -18,10 +20,11 @@ function CallContent({ row }: { row: CallRow }) {
   const [copied, setCopied] = useState('')
   const timing = { '시작 경과': seconds(row.start), '실행 시간': seconds(row.seconds),
     '종료 경과': seconds(row.start != null && row.seconds != null ? row.start + row.seconds : undefined) }
-  const summaryOnly = tab === '출력' && row.output == null && row.summary != null
-  const data = tab === '입력' ? row.input : tab === '출력' ? row.output ?? row.summary
+  const count = activitySummary(row.summary, true)
+  const missing = tab === '출력' && row.output == null && row.status !== 'running'
+  const data = tab === '입력' ? row.input : tab === '출력' ? row.output
     : tab === '원본' ? row.raw : { ...timing, ...row.timing }
-  const text = data == null ? '' : format(data)
+  const text = data == null ? '' : tab === '원본' ? JSON.stringify(data, null, 2) : format(data)
   const Icon = icons[row.kind]
   const copy = async () => {
     try { await navigator.clipboard.writeText(text); setCopied('복사됨') }
@@ -37,6 +40,7 @@ function CallContent({ row }: { row: CallRow }) {
       <span data-state-label={row.status}>{states[row.status ?? ''] ?? row.status ?? '상태 미기록'}</span>
     </div>
     <p className="qa-call-meta">{row.kind} · {row.seq != null ? '이벤트 #' + row.seq : '상세 기록'} · {seconds(row.seconds)} {row.span && ' · ' + row.span}{row.parent && ' ← ' + row.parent}</p>
+    {count && <p className="qa-call-count">{count}</p>}
     {row.truncated && <p className="qa-call-hint">크기 제한으로 일부 내용이 생략되었습니다.</p>}
     {row.error && <p className="qa-call-error">오류 · {row.error}</p>}
     <div className="qa-call-tabs" role="group" aria-label="표시 항목">
@@ -45,10 +49,12 @@ function CallContent({ row }: { row: CallRow }) {
         {copied === '복사됨' ? <Check size={15} /> : <Copy size={15} />}<span aria-live="polite">{copied || '복사'}</span>
       </button>
     </div>
-    {summaryOnly && <p className="qa-call-hint">결과 요약만 남아 있습니다.</p>}
-    {tab === '원본' && !row.detail && <p className="qa-call-hint">실행 이벤트 JSON</p>}
+
+    {tab === '원본' && !row.detail && <p className="qa-call-hint">{row.indexed ? '상세 기록 목록 JSON' : '실행 이벤트 JSON'}</p>}
     {tab === '시간' ? <div className="qa-call-time"><dl>{Object.entries(timing).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>{row.timing && Object.values(row.timing).some(Boolean) && <pre>{format(row.timing)}</pre>}</div>
-      : text ? <pre key={tab} tabIndex={0}>{text}</pre>
+      : missing ? <p className="qa-call-placeholder">{row.detail ? '이 호출에는 반환값이 기록되지 않았습니다.' : '상세 기록이 없어 실제 반환값을 확인할 수 없습니다.'}</p>
+        : (tab === '입력' || tab === '출력') && data != null ? <CallValue key={tab} value={data} />
+        : text ? <pre key={tab} tabIndex={0}>{text}</pre>
         : <p className="qa-call-placeholder">{tab === '출력' && row.status === 'running' ? '결과를 기다리고 있습니다.' : tab + ' 내용이 기록되지 않았습니다.'}</p>}
   </section>
 }
@@ -98,11 +104,10 @@ export function CallPanel({ id, events, running, seq, trigger, failure, sourceGo
   useEffect(() => {
     if (!span) return
     const controller = new AbortController()
-    request<{ span: string; records: TraceRecord[] }>('/qa/turns/' + id + '/trace/span?id=' + encodeURIComponent(span), undefined, controller.signal)
-      .then(value => {
+    readSpan(id, span, controller.signal)
+      .then(records => {
         if (controller.signal.aborted) return
-        if (value.span !== span || !value.records.length || value.records.some(r => r.span !== span)) throw Error()
-        setLoaded({ ...value, index })
+        setLoaded({ span, records, index })
       }).catch(() => { if (!controller.signal.aborted) setLoaded({ span, index }) })
     return () => controller.abort()
   }, [id, span, index])

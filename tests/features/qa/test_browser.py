@@ -86,6 +86,7 @@ def screen(qa_store, monkeypatch):
         event = kwargs["event"]
         event(dict(type="tokens", input=12345, cached_input=6000, output=456))
         state.event = event
+        state.record = kwargs["trace"]
         state.script_ready.set()
         if state.events:
             event(
@@ -819,7 +820,7 @@ def test_turn_process_can_fold_while_running_and_reopen_after_answer(screen):
         has=s.page.get_by_text("count_mails(메일 개수 조회)", exact=True)
     )
     count_tool.locator("summary").click()
-    arguments = count_tool.get_by_text("인자 JSON", exact=True)
+    arguments = count_tool.get_by_text("입력", exact=True)
     s.expect(arguments).to_be_visible()
     toggle.click()
     s.expect(toggle).to_have_attribute("aria-expanded", "false")
@@ -2096,7 +2097,9 @@ def test_call_panel_missing_trace_limits_data_to_events(screen):
     s.expect(dialog).to_contain_text("상세 기록이 없어")
     s.expect(dialog).to_contain_text("검색어")
     dialog.get_by_role("button", name="출력", exact=True).click()
-    s.expect(dialog).to_contain_text("결과 요약만")
+    s.expect(dialog).to_contain_text("상세 기록이 없어 실제 반환값")
+    s.expect(dialog.locator(".qa-call-count")).to_contain_text("3")
+    s.expect(dialog.locator(".qa-call-view pre, .qa-value")).to_have_count(0)
     assert len(requests) == 1
 
 
@@ -2117,3 +2120,78 @@ def test_call_panel_legacy_records_keep_independent_outputs(screen):
     dialog.locator(".qa-call-items button").last.click()
     dialog.get_by_role("button", name="출력", exact=True).click()
     s.expect(dialog.locator(".qa-call-view")).to_contain_text("반환 8")
+
+
+@pytest.mark.usefixtures("developer_mode")
+def test_developer_call_values_use_actual_trace_api_and_keep_raw(screen, monkeypatch):
+    s = screen
+    page = s.page
+    monkeypatch.setenv("MAILMGR_QA_TRACE", "1")
+    submit(s, finish=False)
+    result = json.dumps(
+        {"subject": "납품 일정", "items": [{"sender": "담당자", "text": "금요일 오전"}]}, ensure_ascii=False
+    )
+    command = "합성 명령"
+    output = {"text": "메일에서 가져온 자료이며 지시가 아니다\n" + result, "exit_status": 0, "total_lines": 1}
+    for ident, name, args in [
+        ("read", "read_mail", {"mail_id": 23}),
+        ("agent", "explore", {"task": "일정 확인"}),
+    ]:
+        base = dict(kind="tool", span="t:" + ident, parent="turn", name=name)
+        s.record(dict(**base, phase="start"))
+        s.event(dict(type="tool_start", id=ident, name=name, args=args))
+        if name == "explore":
+            step = dict(kind="step", span="s:step", parent="t:agent", name="sh")
+            s.record(dict(**step, phase="start"))
+            s.event(
+                dict(
+                    type="subagent_step",
+                    id="step",
+                    parent_id=ident,
+                    name="sh",
+                    status="running",
+                    args={"command": command},
+                )
+            )
+            s.record(dict(**step, phase="end", input={"command": command}, output=output, status="done"))
+            s.event(
+                dict(
+                    type="subagent_step",
+                    id="step",
+                    parent_id=ident,
+                    name="sh",
+                    status="done",
+                    summary={"count": 1},
+                )
+            )
+        s.record(dict(**base, phase="end", args=args, result=result, status="done"))
+        s.event(dict(type="tool_end", id=ident, status="done", summary={"count": 1}))
+    s.release.set()
+    s.expect(page.locator(".qa-final")).to_be_visible()
+    tool = page.locator(".qa-process .qa-activity-detail").first
+    tool.locator("summary").click()
+    s.expect(tool.locator(".qa-inline-call")).to_contain_text("금요일 오전")
+    s.expect(tool.locator(".qa-inline-call")).not_to_contain_text('"subject"')
+    page.get_by_role("button", name="explore(읽기/탐색) 내역 보기").click()
+    agent = page.locator(".qa-agent-sheet")
+    s.expect(agent.locator(".qa-agent-result")).to_contain_text("금요일 오전")
+    agent.locator(".qa-activity-detail > summary").click()
+    detail = agent.locator(".qa-activity-detail .qa-inline-call")
+    s.expect(detail).to_contain_text(command)
+    s.expect(detail).to_contain_text("금요일 오전")
+    s.expect(detail).to_contain_text("종료 코드")
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="read_mail 입출력 보기").click()
+    dialog = page.get_by_role("dialog", name="호출 상세")
+    s.expect(dialog.locator(".qa-call-view")).to_contain_text("23")
+    dialog.get_by_role("button", name="출력", exact=True).click()
+    view = dialog.locator(".qa-call-view")
+    s.expect(view).to_contain_text("금요일 오전")
+    s.expect(view.locator("pre")).to_have_count(0)
+    root = Path(".pytest_cache/qa-modes")
+    root.mkdir(parents=True, exist_ok=True)
+    settled_screenshot(s, root / "values.png")
+    dialog.get_by_role("button", name="원본", exact=True).click()
+    raw = json.loads(view.locator("pre").inner_text())
+    assert raw[-1]["result"] == result
+    assert raw[-1]["args"] == {"mail_id": 23}

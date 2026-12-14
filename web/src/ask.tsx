@@ -634,6 +634,7 @@ function AskContent() {
     if (!isMobile) restoreAgentFocus()
   }
   const agentPanel = activity && <AgentActivityPanel activity={activity} mobile={isMobile}
+    traceTurn={developer && agentTurn?.error !== 'source_gone' ? agentTurn?.id : undefined}
     onClose={closeAgent} restoreFocus={restoreAgentFocus} />
   const between = (conversation?.compactions ?? []).filter(c => c.turn_id === null && c.after !== null)
   const placed = (index: number) => between.filter(c => turns.findLastIndex(t => Date.parse(t.started_at) <= Date.parse(c.created_at)) === index).map(c => <CompactionMarker key={`c${c.id}`} trigger={c.trigger} before={c.before} after={c.after ?? 0} summary={c.summary} />)
@@ -691,7 +692,7 @@ function AskContent() {
                     {developer && <TurnInspector id={turn.id} events={events} onInspect={inspect} failure={turn.failure}
                       connection={turn.status === 'running' ? (transport?.id === turn.id ? transport.label : '연결 중') : undefined}
                       truncated={turn.truncated || turn.process.truncated} />}
-                    <ProcessView turn={turn} onInspect={developer ? inspect : undefined} traceEnabled={developer && traceEnabled} answer={turn.answer_md}
+                    <ProcessView turn={turn} onInspect={developer && turn.error !== 'source_gone' ? inspect : undefined} traceEnabled={developer && traceEnabled} answer={turn.answer_md}
                       compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
                       onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
                   </CollapsibleContent>
