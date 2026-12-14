@@ -310,6 +310,86 @@ function OfficeSettings({ inWizard = false }: { inWizard?: boolean }) {
   </section>
 }
 
+const SKIP_GROUPS: { label: string; exts: string[] }[] = [
+  { label: '이미지', exts: ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'tif', 'tiff'] },
+  { label: '그 밖', exts: ['pdf', 'xlsx', 'xls', 'xlsm', 'csv', 'docx', 'doc', 'pptx', 'ppt', 'txt', 'log'] },
+  { label: '압축', exts: ['zip', '7z', 'tar', 'gz', 'tgz'] },
+]
+const PRESET_SKIP_EXTS = new Set(SKIP_GROUPS.flatMap((group) => group.exts))
+
+function AttachmentFilterSettings() {
+  const { data, error } = useRemote<{ skip_extensions: string[]; counts: Record<string, number> }>('/settings/attachments')
+  const [selected, setSelected] = useState<string[] | null>(null)
+  const [custom, setCustom] = useState<string | null>(null)
+  const [counts, setCounts] = useState<Record<string, number> | null>(null)
+  const [pending, setPending] = useState(false)
+  const [message, setMessage] = useState('')
+  const [saveError, setSaveError] = useState('')
+
+  const activeSelected = selected ?? (data ? data.skip_extensions.filter((ext) => PRESET_SKIP_EXTS.has(ext)) : [])
+  const activeCustom = custom ?? (data ? data.skip_extensions.filter((ext) => !PRESET_SKIP_EXTS.has(ext)).join(', ') : '')
+  const activeCounts = counts ?? data?.counts ?? {}
+
+  const toggle = (ext: string, checked: boolean) => {
+    const next = checked ? [...new Set([...activeSelected, ext])] : activeSelected.filter((item) => item !== ext)
+    setSelected(next)
+    setMessage('')
+    setSaveError('')
+  }
+
+  const save = async () => {
+    setPending(true); setMessage(''); setSaveError('')
+    const extra = activeCustom
+      .split(/[\s,;]+/)
+      .map((item) => item.trim().replace(/^\.+/, '').toLowerCase())
+      .filter(Boolean)
+    const combined = [...new Set([...activeSelected, ...extra])].sort()
+    try {
+      const result = await request<{
+        skip_extensions: string[]
+        counts: Record<string, number>
+        newly_skipped: number
+        reopened: number
+      }>('/settings/attachments', { skip_extensions: combined }, undefined, 'PUT')
+      setSelected(result.skip_extensions.filter((ext) => PRESET_SKIP_EXTS.has(ext)))
+      setCustom(result.skip_extensions.filter((ext) => !PRESET_SKIP_EXTS.has(ext)).join(', '))
+      setCounts(result.counts)
+      setMessage(
+        `다음 가져오기·색인 때 적용 · 새로 빠지는 파일 ${result.newly_skipped.toLocaleString('ko-KR')}개 · 다시 처리할 파일 ${result.reopened.toLocaleString('ko-KR')}개`
+      )
+    } catch (e) {
+      setSaveError(String(e))
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const otherCounts = Object.entries(activeCounts).filter(([ext]) => !PRESET_SKIP_EXTS.has(ext))
+
+  return <section className="card"><h3>색인에서 뺄 첨부 형식</h3>
+    <p className="hint">뺀 형식은 글자 뽑기·AI 정리·내용 색인을 건너뜁니다. 파일 이름 검색과 내려받기, 본문 이미지는 그대로 남습니다.</p>
+    {data && <>
+      <div className="ext-groups">{SKIP_GROUPS.map((group) => <fieldset key={group.label}>
+        <legend>{group.label}</legend>
+        <div className="ext-grid">{group.exts.map((ext) => {
+          const count = activeCounts[ext] ?? 0
+          return <label key={ext} className="ext-item">
+            <input type="checkbox" disabled={pending} checked={activeSelected.includes(ext)} onChange={(e) => toggle(ext, e.target.checked)} />
+            <span>{ext}{count > 0 && <small className="muted"> ({count.toLocaleString('ko-KR')})</small>}</span>
+          </label>
+        })}</div>
+      </fieldset>)}</div>
+      <label className="ext-custom">그 밖의 확장자 직접 입력(쉼표·공백 구분)
+        <input type="text" disabled={pending} value={activeCustom} placeholder="예: dwg, step, bin" onChange={(e) => { setCustom(e.target.value); setMessage(''); setSaveError('') }} />
+      </label>
+      {otherCounts.length > 0 && <details><summary>현재 데이터의 다른 확장자 수</summary><p className="muted">{otherCounts.map(([ext, count]) => `${ext}: ${count.toLocaleString('ko-KR')}개`).join(' · ')}</p></details>}
+      <div className="actions"><button type="button" disabled={pending} onClick={() => void save()}>저장</button></div>
+    </>}
+    {message && <p role="status" className="result-message">{message}</p>}
+    {(error || saveError) && <p className="error" role="alert">{saveError || error}</p>}
+  </section>
+}
+
 function Environment() {
   const { data, error, refresh } = useRemote<{ items: { name: string; status: string; detail: string }[] }>('/setup/env')
   return <section className="card"><p>문제 항목이 있어도 다음 단계로 갈 수 있습니다. 가져오기 전에 안내에 따라 환경을 준비하세요.</p>
@@ -518,7 +598,7 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
     try { await request('/setup/complete', {}); await onCompleted() } catch (e) { setMessage(String(e)) }
   }
   return <><ol className="wizard-steps">{STEPS.map((name, n) => <li key={name} className={step === n + 1 ? 'active' : ''}>{n + 1}. {name}</li>)}</ol><h3>{step}. {STEPS[step - 1]}</h3>
-    {step === 1 && <><Environment /><OfficeSettings inWizard /></>}
+    {step === 1 && <><Environment /><OfficeSettings inWizard /><AttachmentFilterSettings /></>}
     {step === 2 && (setup.model_locked ? <p className="hint">고정된 모델: {setup.embedding_model}</p> : <ModelPicker onReady={setReady} />)}
     {step === 3 && <><Connections onTested={setTested} onSaved={() => setLlmRevision(r => r + 1)} /><QaStageModels revision={llmRevision} title="질문 단계 모델" intro="질문 탭이 쓸 모델을 고릅니다(선택 사항). 사내·외부 연결을 등록하고 시험에 성공한 모델을 고르면 질문 단계 여덟 개가 모두 그 모델을 씁니다. 고르지 않으면 로컬 기본 모델을 씁니다." /><StageGroupModels revision={llmRevision} /></>}
     {step === 4 && <><SourcesView showBuilds={false} onHasSources={setHasSources} /><StartDatePanel inWizard onReadyChange={setStartDateReady} /></>}
@@ -569,7 +649,7 @@ export function SettingsView() {
       <div id="settings-content" className="settings-content" role="tabpanel" aria-label={tab}>
         <SettingsIntro tab={tab} />
         <ConfigErrors showPath={tab === '데이터 관리'} />
-        {tab === '일반' && <><MailboxSettings /><QaModeSwitch /><StartDatePanel /><OfficeSettings /></>}
+        {tab === '일반' && <><MailboxSettings /><QaModeSwitch /><StartDatePanel /><OfficeSettings /><AttachmentFilterSettings /></>}
         {profileOpened && <div hidden={tab !== '프로필'}><ProfileCard /></div>}
         {tab === '일정' && <><InterpretationWindowPanel /><SchedulePanel manage /></>}
         {tab === 'LLM 단계' && <LlmSettings />}

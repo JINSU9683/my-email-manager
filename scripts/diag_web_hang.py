@@ -81,6 +81,7 @@ SETTINGS_TABS = {
         "/api/settings/start-date",
         "/api/sources/scan",
         "/api/settings/office",
+        "/api/settings/attachments",
     ),
     "프로필": ("/api/settings/profile",),
     "일정": ("/api/settings/interpretation-schedule", "/api/sources", "/api/schedule"),

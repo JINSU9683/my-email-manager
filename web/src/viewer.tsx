@@ -8,7 +8,9 @@ type Attachment = {
   blob_hash: string | null
   summary?: string | null
   url: string; text_url: string | null; open_url: string | null
+  is_archive?: boolean; archive_status?: string | null; archive_member_count?: number; skipped?: boolean
 }
+type ArchiveMember = { ordinal: number; path: string; size: number | null; status: string; has_text: boolean }
 type Copy = { source: string | null; folder: string | null; status: string }
 type QuotedBy = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; copies: Copy[] }
 type ThreadMail = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; preview: string | null; restored: boolean; has_attachments: boolean; normalized: boolean; status: string | null; outside?: boolean }
@@ -24,6 +26,8 @@ type ViewerHighlight = { text: string; fallback?: string; attachmentId?: number 
 const SANDBOX = 'allow-same-origin allow-popups allow-popups-to-escape-sandbox'
 const STATES: Record<string, string> = { indexed: '등재', record_only: '기록 전용', excluded: '제외', pending: '판정 대기' }
 const COPY_STATES: Record<string, string> = { present: '', removed_from_mailbox: '메일함에서 사라짐', outside_offline_window: '오프라인 기간 밖', source_unregistered: '가져올 곳 등록 해제' }
+const ARCHIVE_STATUS: Record<string, string> = { skipped: '색인에서 뺀 형식', encrypted: '암호 걸림', too_large: '너무 큼', failed: '열지 못함', not_selected: '압축 안 처리 수 넘음', nested: '안의 압축' }
+const UNDOWNLOADABLE_MEMBER = new Set(['encrypted', 'too_large', 'failed', 'nested'])
 const date = (value: string | null) => value ? new Date(value).toLocaleString('ko-KR') : '알 수 없음'
 const person = (name: string | null, address: string | null) => name && address ? `${name} <${address}>` : name || address || '알 수 없음'
 const size = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`
@@ -111,6 +115,9 @@ export function ViewerContent({ mailId, attachmentId, embedded, highlight, onSel
   const [dismissedEvidence, setDismissedEvidence] = useState<ViewerHighlight | Evidence | null>(null)
   const [notice, setNotice] = useState('')
   const [loaded, setLoaded] = useState(0)
+  const [archiveMembers, setArchiveMembers] = useState<Record<number, ArchiveMember[] | 'loading' | string>>({})
+  const [openArchives, setOpenArchives] = useState<Record<number, boolean>>({})
+  const [memberPreview, setMemberPreview] = useState<{ title: string; text: string } | null>(null)
   const iframe = useRef<HTMLIFrameElement>(null)
   const attachments = useRef<HTMLDivElement>(null)
   const api = `/mails/${mailId}${attachmentId === undefined ? '' : `/attachments/${attachmentId}/mail`}`
@@ -131,6 +138,30 @@ export function ViewerContent({ mailId, attachmentId, embedded, highlight, onSel
     ...(target.blobHash ? { file: target.blobHash } : evidenceFile?.blob_hash ? { file: evidenceFile.blob_hash } : {}),
   }) : null
   const standaloneUrl = `/mail/${mailId}${standaloneParams ? `#${standaloneParams}` : ''}`
+
+  const toggleArchive = async (aid: number) => {
+    const nextOpen = !openArchives[aid]
+    setOpenArchives(prev => ({ ...prev, [aid]: nextOpen }))
+    if (nextOpen && archiveMembers[aid] === undefined) {
+      setArchiveMembers(prev => ({ ...prev, [aid]: 'loading' }))
+      try {
+        const items = await request<ArchiveMember[]>(`/mails/${mailId}/attachments/${aid}/members`, undefined, undefined, 'GET')
+        setArchiveMembers(prev => ({ ...prev, [aid]: items }))
+      } catch (e) {
+        setArchiveMembers(prev => ({ ...prev, [aid]: String(e) }))
+      }
+    }
+  }
+
+  const openMemberText = async (aid: number, member: ArchiveMember) => {
+    try {
+      const response = await fetch(`/api/mails/${mailId}/attachments/${aid}/members/${member.ordinal}/text`)
+      const text = await response.text()
+      setMemberPreview({ title: member.path, text: response.ok ? text : '글자를 읽지 못했습니다.' })
+    } catch (e) {
+      setMemberPreview({ title: member.path, text: String(e) })
+    }
+  }
 
   useEffect(() => {
     if (embedded) return
@@ -213,9 +244,42 @@ export function ViewerContent({ mailId, attachmentId, embedded, highlight, onSel
                 : previewable ? <button type="button" className="chip-main" onClick={() => setPreview({ file, evidence: currentEvidence })} aria-label={`${file.filename} 미리보기`}>{chipIcon(file)}<span><strong>{file.filename}</strong><small>{size(file.size)}</small></span></button>
                 : <a className="chip-main" href={file.url} download={file.filename} aria-label={`${file.filename} 내려받기`}>{chipIcon(file)}<span><strong>{file.filename}</strong><small>{size(file.size)}</small></span></a>}
               {file.summary && <span className="image-summary" title={file.summary}>{file.summary}</span>}
-              <span className="chip-actions">{(file.open_url || previewable) && <a href={file.url} download={file.filename}>내려받기</a>}{file.text_url && <a href={file.text_url} target="_blank" rel="noopener noreferrer">추출 텍스트</a>}</span>
+              <span className="chip-actions">
+                {(file.open_url || previewable) && <a href={file.url} download={file.filename}>내려받기</a>}
+                {file.text_url && <a href={file.text_url} target="_blank" rel="noopener noreferrer">추출 텍스트</a>}
+                {!file.text_url && file.skipped && <span className="muted">색인에서 뺀 형식</span>}
+                {file.is_archive && attachmentId === undefined && <button type="button" className="archive-toggle" aria-expanded={!!openArchives[file.id]} aria-label={`${file.filename} 압축 안 파일 ${openArchives[file.id] ? '접기' : '펼치기'}`} onClick={() => void toggleArchive(file.id)}>{openArchives[file.id] ? '▴' : '▾'} {file.archive_member_count ?? 0}</button>}
+              </span>
             </li>
           })}</ul>
+          {files.filter(file => file.is_archive && openArchives[file.id]).map(file => {
+            const state = archiveMembers[file.id]
+            return <div key={file.id} className="archive-panel">
+              <div className="archive-panel-head"><strong>{file.filename}</strong><span className="muted">안 파일 {file.archive_member_count ?? 0}개</span></div>
+              {state === 'loading' && <p className="muted">목록을 불러오고 있습니다.</p>}
+              {typeof state === 'string' && state !== 'loading' && <p className="error" role="alert">{state}</p>}
+              {Array.isArray(state) && (state.length === 0 ? <p className="muted">{ARCHIVE_STATUS[file.archive_status ?? ''] || '안 파일 없음'}</p> : <ul className="archive-members">
+                {state.map(member => {
+                  const statusLabel = member.status !== 'ok' ? (ARCHIVE_STATUS[member.status] ?? member.status) : ''
+                  const downloadable = !UNDOWNLOADABLE_MEMBER.has(member.status)
+                  const leaf = member.path.split('/').pop() || member.path
+                  return <li key={member.ordinal} className="archive-member-row">
+                    <span className="archive-member-path">{member.path}</span>
+                    <span className="archive-member-size muted">{member.size != null ? size(member.size) : '—'}</span>
+                    {statusLabel && <span className="archive-member-status muted">{statusLabel}</span>}
+                    <span className="archive-member-actions">
+                      {member.has_text && <button type="button" onClick={() => void openMemberText(file.id, member)}>글자</button>}
+                      {downloadable && <a href={`/api/mails/${mail.id}/attachments/${file.id}/members/${member.ordinal}`} download={leaf}>받기</a>}
+                    </span>
+                  </li>
+                })}
+              </ul>)}
+            </div>
+          })}
+          {memberPreview && <div className="attachment-preview archive-member-text">
+            <div className="actions"><h3>{memberPreview.title}</h3><button type="button" onClick={() => setMemberPreview(null)}>닫기</button></div>
+            <pre>{memberPreview.text}</pre>
+          </div>}
           {selectedPreview && <div className="attachment-preview"><div className="actions"><h3>{selectedPreview.filename}</h3><button type="button" onClick={() => { setPreview(null); setDismissedEvidence(currentEvidence); if (!target) setEvidence(null) }}>닫기</button></div>
             {selectedPreview.text_url && selectedPreview.id === evidenceFile?.id ? <iframe title="첨부 추출 텍스트" src={selectedPreview.text_url} sandbox={SANDBOX} /> : selectedPreview.mime.startsWith('image/') ? <img src={selectedPreview.url} alt={selectedPreview.filename} /> : <iframe title="PDF 미리보기" src={selectedPreview.url} />}
           </div>}
