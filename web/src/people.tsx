@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { Search } from 'lucide-react'
 import { request } from './http.ts'
 import './people.css'
 
@@ -78,8 +79,139 @@ function formatRange(start: string, end: string | null): string {
   return `${start} ~ ${end}`
 }
 
-function affiliation(p: PersonSummary): string {
-  return [p.org, p.dept, p.title].filter(Boolean).join(' · ')
+function team(p: PersonSummary): string {
+  return [p.org, p.dept].filter(Boolean).join(' ')
+}
+
+function ym(value: string): string {
+  return value.slice(0, 7)
+}
+
+function spokenMonth(value: string): string {
+  const m = /^(\d{4})-(\d{2})/.exec(value)
+  return m ? `${m[1]}년 ${Number(m[2])}월` : value
+}
+
+function monthRange(start: string, end: string): string[] {
+  const a = /^(\d{4})-(\d{2})/.exec(start)
+  const b = /^(\d{4})-(\d{2})/.exec(end)
+  if (!a || !b) return []
+  const out: string[] = []
+  let y = Number(a[1])
+  let mo = Number(a[2])
+  const last = Number(b[1]) * 12 + Number(b[2])
+  while (y * 12 + mo <= last && out.length < 240) {
+    out.push(`${y}-${String(mo).padStart(2, '0')}`)
+    mo += 1
+    if (mo > 12) {
+      mo = 1
+      y += 1
+    }
+  }
+  return out
+}
+
+/** 함께한 기간과 메일 수를 한 문장으로 쓴다. */
+function story(card: PersonCard): string {
+  const { sent, direct } = card.summary
+  const first = ym(card.first)
+  const last = ym(card.last)
+  const when = !first
+    ? ''
+    : !last || first === last
+      ? `${spokenMonth(first)}에 `
+      : `${spokenMonth(first)}부터 ${spokenMonth(last)}까지 `
+  const base = `${when}메일 ${sent}통을 보냈습니다.`
+  return direct > 0 ? `${base} 그중 ${direct}통은 나에게 직접 보낸 메일입니다.` : base
+}
+
+type SummaryLine = { kind: 'lead' | 'dated' | 'recent' | 'plain'; when: string; text: string }
+
+const DATED = /^(\d{4}-\d{2}(?:\s*~\s*(?:\d{4}-)?\d{2})?)\s+(.+)$/
+const RECENT = /^최근\s*[:：]\s*(.+)$/
+
+/** 업무 요약 줄을 첫 줄(맡은 일)·시기별 줄·최근 줄로 나눈다. 형식이 달라도 글은 그대로 보인다. */
+function summaryLines(lines: string[]): SummaryLine[] {
+  return lines.map((raw, idx) => {
+    const line = raw.trim()
+    const recent = RECENT.exec(line)
+    if (recent) return { kind: 'recent', when: '최근', text: recent[1] }
+    const dated = DATED.exec(line)
+    if (dated) return { kind: 'dated', when: dated[1].replace(/\s+/g, ''), text: dated[2] }
+    return { kind: idx === 0 ? 'lead' : 'plain', when: '', text: line }
+  })
+}
+
+function ActivityStrip({ card }: { card: PersonCard }) {
+  const months = monthRange(ym(card.first), ym(card.last))
+  if (months.length < 3) return null
+  const index = new Map(months.map((m, i) => [m, i]))
+  const counts = months.map(() => 0)
+  for (const t of card.threads) {
+    for (const m of monthRange(ym(t.start), ym(t.end || t.start))) {
+      const i = index.get(m)
+      if (i !== undefined) counts[i] += 1
+    }
+  }
+  const max = Math.max(1, ...counts)
+  const peak = counts.indexOf(Math.max(...counts))
+  const eras = card.history.length > 1 ? card.history : []
+  const ticks = months
+    .map((m, i) => ({ m, i }))
+    .filter(({ m, i }) => i === 0 || i === months.length - 1 || (m.endsWith('-01') && i > 2 && i < months.length - 3))
+  const columns = { '--months': months.length } as CSSProperties
+  return (
+    <figure className="people-activity" style={columns}>
+      <div
+        className="people-bars"
+        role="img"
+        aria-label={`${spokenMonth(months[0])}부터 ${spokenMonth(months[months.length - 1])}까지 달마다 이 사람이 메일을 보낸 스레드 수. 가장 많은 달은 ${spokenMonth(months[peak])} ${counts[peak]}개.`}
+      >
+        {months.map((m, i) => (
+          <span
+            key={m}
+            className={counts[i] ? 'people-bar' : 'people-bar people-bar-empty'}
+            style={{ '--h': counts[i] / max, '--i': Math.min(i, 40) } as CSSProperties}
+            title={`${m} 스레드 ${counts[i]}개`}
+          />
+        ))}
+      </div>
+      {eras.length > 0 && (
+        <div className="people-eras" aria-hidden="true">
+          {eras.map((r, idx) => {
+            const from = index.get(ym(r.start)) ?? 0
+            const to = r.end ? (index.get(ym(r.end)) ?? months.length - 1) : months.length - 1
+            // 앞 구간과 달라진 칸만 적어 좁은 구간에서도 무엇이 바뀌었는지 읽히게 한다.
+            const prev = idx > 0 ? eras[idx - 1] : null
+            const changed = prev ? [r.team !== prev.team ? r.team : '', r.title !== prev.title ? r.title : ''] : [r.team, r.title]
+            const label = changed.filter(Boolean).join(' ') || [r.team, r.title].filter(Boolean).join(' ')
+            return (
+              <span
+                key={`${r.start}-${idx}`}
+                className="people-era"
+                style={{ gridColumn: `${from + 1} / ${Math.max(from, to) + 2}` }}
+                title={`${formatRange(r.start, r.end)} ${[r.team, r.title].filter(Boolean).join(' ')}`}
+              >
+                {label}
+              </span>
+            )
+          })}
+        </div>
+      )}
+      <div className="people-ticks" aria-hidden="true">
+        {ticks.map(({ m, i }) => (
+          <span
+            key={m}
+            className={i === 0 ? 'people-tick first' : i === months.length - 1 ? 'people-tick last' : 'people-tick'}
+            style={{ gridColumn: `${i + 1}` }}
+          >
+            {i === 0 || i === months.length - 1 ? m : m.slice(0, 4)}
+          </span>
+        ))}
+      </div>
+      <figcaption>막대 하나는 한 달이고, 높이는 그달 이 사람이 메일을 보낸 스레드 수입니다.</figcaption>
+    </figure>
+  )
 }
 
 type DetailState = {
@@ -253,13 +385,16 @@ export function PeopleView({
     <div className="people-layout">
       <aside className="people-list-pane" aria-label="사람 목록">
         <div className="people-controls">
-          <input
-            type="search"
-            aria-label="사람 검색"
-            placeholder="이름·팀·직책·주소 검색"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-          />
+          <label className="people-search">
+            <Search size={17} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="사람 검색"
+              placeholder="이름, 팀, 직책, 주소"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
+          </label>
           <label className="people-sort">
             <span>정렬</span>
             <select
@@ -272,6 +407,7 @@ export function PeopleView({
               <option value="name">이름 순</option>
             </select>
           </label>
+          <p className="people-legend">오른쪽 숫자는 나에게 직접 보낸 메일 수입니다.</p>
         </div>
 
         {listError && (
@@ -282,7 +418,7 @@ export function PeopleView({
 
         <ul className="people-list">
           {items.map((person) => {
-            const sub = [person.dept || person.org, person.title].filter(Boolean).join(' ')
+            const sub = person.dept || person.org
             const active = selected === person.address
             return (
               <li key={person.address}>
@@ -293,8 +429,11 @@ export function PeopleView({
                   onClick={() => choose(person.address)}
                 >
                   <div className="people-row-main">
-                    <span className="people-row-name">{person.name}</span>
-                    {person.detail && <span className="people-badge">상세</span>}
+                    <span className="people-row-name">
+                      {person.name}
+                      {person.title && <span className="people-row-title">{person.title}</span>}
+                    </span>
+                    {person.detail && <span className="people-badge">AI 정리</span>}
                   </div>
                   <div className="people-row-sub">
                     <span className="people-row-affil">{sub || person.address}</span>
@@ -335,19 +474,20 @@ export function PeopleView({
           <>
             <header className="card people-header">
               <div className="people-header-top">
-                <h3>
+                <h3 className="people-name">
                   {card.summary.name}
-                  {affiliation(card.summary) && (
-                    <span className="people-header-affil"> · {affiliation(card.summary)}</span>
-                  )}
+                  {card.summary.title && <span className="people-name-title">{card.summary.title}</span>}
                 </h3>
-                {card.summary.detail && <span className="people-badge">상세 카드</span>}
+                {card.summary.detail && (
+                  <span className="people-badge" title="업무 요약과 스레드별 역할을 AI가 정리했습니다">
+                    AI 정리
+                  </span>
+                )}
               </div>
+              {team(card.summary) && <p className="people-team">{team(card.summary)}</p>}
               <p className="people-address">{card.summary.address}</p>
-              <p className="muted people-stats">
-                함께한 기간 {formatRange(card.first, card.last)} · 보낸 메일 {card.summary.sent}통(나에게 직접{' '}
-                {card.summary.direct}통) · 스레드 {card.thread_count}개
-              </p>
+              <p className="people-story">{story(card)}</p>
+              <ActivityStrip key={card.summary.address} card={card} />
             </header>
 
             {card.history.length > 0 && (
@@ -381,16 +521,30 @@ export function PeopleView({
             {card.work_summary && card.work_summary.length > 0 && (
               <section className="card people-section">
                 <h4>업무 요약</h4>
-                <ul className="people-summary-list">
-                  {card.work_summary.map((line, idx) => (
-                    <li key={idx}>{line}</li>
-                  ))}
-                </ul>
+                {summaryLines(card.work_summary).map((line, idx) =>
+                  line.kind === 'lead' ? (
+                    <p key={idx} className="people-work-lead">
+                      {line.text}
+                    </p>
+                  ) : null,
+                )}
+                <ol className="people-summary-list">
+                  {summaryLines(card.work_summary).map((line, idx) =>
+                    line.kind === 'lead' ? null : (
+                      <li key={idx} className={line.kind === 'recent' ? 'people-work-recent' : undefined}>
+                        <span className="people-work-when">{line.when}</span>
+                        <span>{line.text}</span>
+                      </li>
+                    ),
+                  )}
+                </ol>
               </section>
             )}
 
             <section className="card people-section">
-              <h4>함께한 스레드 ({card.threads.length})</h4>
+              <h4>
+                함께한 스레드 <span className="people-count">{card.threads.length}</span>
+              </h4>
               {card.threads.length === 0 ? (
                 <p className="muted">보낸 메일이 있는 스레드가 없습니다.</p>
               ) : (
@@ -415,7 +569,7 @@ export function PeopleView({
                                 <span>{t.title}</span>
                               )}
                             </td>
-                            {card.summary.detail && <td>{t.role ?? ''}</td>}
+                            {card.summary.detail && <td className="people-role">{t.role ?? ''}</td>}
                           </tr>
                         ))}
                       </tbody>
@@ -435,6 +589,7 @@ export function PeopleView({
             <section className="card people-section">
               <div className="people-mails-header">
                 <h4>주고받은 메일</h4>
+                <span className="people-mails-note">보냄·받음은 {card.summary.name} 기준</span>
                 <a
                   className="people-mailbox-link"
                   href={`/?participant=${encodeURIComponent(card.summary.address)}#mail`}
