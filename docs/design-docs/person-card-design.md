@@ -3,7 +3,7 @@ type: Design
 title: 인물 카드와 사람 탭
 description: 사람마다 이름·팀·직책 이력과 그 사람이 보낸 메일 기준의 함께한 스레드를 보이는 인물 카드, 나에게 직접 5통 이상인 사람만 LLM으로 업무 요약·역할을 쓰는 상세 카드, 입력 상한과 새 메일만 보내는 갱신, 사람 탭 화면
 status: accepted
-last_updated: 2026-12-14
+last_updated: 2026-12-17
 ---
 
 # 인물 카드와 사람 탭
@@ -111,7 +111,7 @@ doyun.kim@voltmobility.example
 ```
 
 - **머리**: 이름과 직책(한국식 "이름 직책"), 지금 기관·팀(주소록 3절 칸 고르기 그대로), 주소, 함께한 기간·보낸 메일 수·나에게 직접 수를 한 문장으로 쓴다.
-  - 그 아래 **함께한 시간 막대**: 함께한 기간의 달마다 막대 하나, 높이는 그달 이 사람이 메일을 보낸 스레드 수(스레드의 시작~끝 달을 모두 센다). 3달 미만이면 그리지 않는다. 이력이 두 줄 이상이면 막대 아래에 구간마다 앞과 달라진 칸(팀 또는 직책)을 띠로 보인다. 막대는 처음 열 때 한 번만 자라며, 움직임 줄이기 설정이면 움직이지 않는다(2026-12-15 화면 디자인).
+  - 그 아래 **함께한 시간 막대**: 함께한 기간의 달마다 막대 하나, 높이는 그달 이 사람이 메일을 보낸 스레드 수(스레드의 시작~끝 달을 모두 센다). 3달 미만이면 그리지 않는다. 막대 부품(`web/src/time-strip.tsx`)은 [스레드 카드 상세](mail-viewer-design.md#스레드-카드-탭)와 함께 쓴다. 이력이 두 줄 이상이면 막대 아래에 구간마다 앞과 달라진 칸(팀 또는 직책)을 띠로 보인다. 막대는 처음 열 때 한 번만 자라며, 움직임 줄이기 설정이면 움직이지 않는다(2026-12-15 화면 디자인).
   - 스레드 수는 함께한 스레드 제목 옆에 둔다.
 - **이력 표**: 기간·팀·직책(이름이 바뀐 적이 있으면 이름 칸을 더한다). 년-월 단위.
   - 그 사람의 서명(`contact_signature` + `signature_fields`)을 처음 쓴 때 순으로 놓고, 빈 칸은 바로 앞 값을 이어 쓴다(빈 칸은 변경으로 보지 않는다).
@@ -134,7 +134,7 @@ doyun.kim@voltmobility.example
   - **고칠 때** 입력은 지난 카드(요약 + 역할 줄)와 지난번 이후 새로 보낸 메일의 요약뿐이다. 넘으면 처음 만들 때처럼 나눈다.
 - **바뀌지 않은 스레드의 역할은 코드가 지킨다**: 고칠 때 모델이 받는 것은 새 메일이 있는 스레드뿐이고, 저장할 때 그 스레드의 역할만 바꾼다. 다른 스레드 역할은 모델 출력에 있어도 버린다.
 - **언제 다시 만드는가**: 상세 대상 사람이 지난 카드 이후 새로 보낸(요약이 끝난) 메일이 있으면, 해석 시간대 한 번에 사람당 최대 한 번.
-- 표 `person_card(address PK, status, summary_md, covered_mail_id, input_hash, model, ai_run_id, format, created_at, updated_at)`, `person_card_role(address, thread_id, role, updated_mail_id, PRIMARY KEY(address, thread_id))`. 소유: interpretation.
+- 표 `person_card(address PK, status, summary_md, covered_mail_id, input_hash, model, ai_run_id, format, hidden, created_at, updated_at)`, `person_card_role(address, thread_id, role, updated_mail_id, PRIMARY KEY(address, thread_id))`. 소유: interpretation.
 - 기준 아래로 내려가거나 자동 발신으로 바뀐 사람의 상세 카드는 지우지 않고 숨긴다(다시 넘으면 그대로 이어 쓴다, 내 판단).
 - 실패한 카드는 해석 단계 실패 항목 다시 시도에 넣는다.
 
@@ -166,8 +166,8 @@ doyun.kim@voltmobility.example
 
 ### 6. 설정
 
-- `people.detail_min_direct`(기본 5), `people.input_chars`(기본 12,000). 설정 → 성능 또는 해석에 둔다.
-- LLM 단계 `person_card`는 설정 → AI 단계 목록에 다른 해석 단계와 같이 보인다.
+- `people.detail_min_direct`(기본 5), `people.input_chars`(기본 12,000). 설정 → 성능에 둔다.
+- LLM 단계 `person_card`는 설정 → LLM 단계 목록에 다른 해석 단계와 같이 보인다.
 
 ## 검증 기준
 

@@ -2,8 +2,8 @@
 type: Execution Plan
 title: 첨부 확장자 거르기와 압축 파일 열기 구현
 description: 확장자 거르기 설정·처리·색인 소급과 zip·tar 계열·7z 압축 열기(안 파일 5개 선택, 보수적 상한)를 서버·화면·문서까지 구현하는 작업 순서
-status: done
-last_updated: 2026-12-14
+status: completed
+last_updated: 2026-12-17
 ---
 
 # 첨부 확장자 거르기와 압축 파일 열기 구현 계획

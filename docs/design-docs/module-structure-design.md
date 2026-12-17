@@ -3,7 +3,7 @@ type: Design
 title: 모듈 구조
 description: 패키지 구조, 공용 핵심의 포트·이벤트, 작업 실행 방식, import 규칙 계약
 status: accepted
-last_updated: 2026-11-29
+last_updated: 2026-12-17
 ---
 
 # 모듈 구조
@@ -25,11 +25,12 @@ src/mailmgr/
     markdown/                    # Markdown 공용 순수 함수(평문 변환, 근거 문장 글자 비교 excerpt — 질문 탭과 스레드 카드가 함께 쓴다)
     ports/                       # 기능 사이에 필요한 포트(Protocol) 정의
     config/                      # 설정 폴더와 사용자 프로필
+    file_skip.py                 # 첨부 확장자 거르기 규칙(첨부·해석·검색·질문이 함께 쓴다)
   features/
     ingestion/                   # 수집·정규화(메일별 Markdown 포함)
     triage/                      # 등재 판정, 판단 요청, 제외함
-    attachments/                 # 첨부 텍스트 추출·이미지 크기와 장식 판별(정규화층)
-    interpretation/              # 이미지·첨부 설명, 본문과의 관계, 메일 요약, 메일 해석 문서(AI층)
+    attachments/                 # 첨부 텍스트 추출·압축 파일 열기·이미지 크기와 장식 판별(정규화층)
+    interpretation/              # 이미지·첨부 설명, 본문과의 관계, 메일 요약, 메일 해석 문서, 스레드 카드, 서명 칸, 인물 카드(AI층)
     search/                      # P0: 색인(키워드·벡터) 생성, P1: 검색
     viewer/                      # P1: 메일 뷰어, 메일함 목록
     qa/                          # P2: 질문 탭 에이전트, 질문 대화, 답변 평가

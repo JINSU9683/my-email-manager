@@ -3,7 +3,7 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-12-14
+last_updated: 2026-12-17
 ---
 
 # 데이터 모델
@@ -94,11 +94,13 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `doc_family` | attachments | 문서 계보(같은 문서의 판 묶음, 규칙. 첨부 마이그레이션 4) | `id`, `stem`(뿌리 이름), `ext_group`(doc·xls·ppt 또는 확장자), `name`(최신판 파일 이름) |
 | `doc_version` | attachments | 계보의 판 하나(해시 단위) | `blob_hash` PK, `family_id` → `doc_family` ON DELETE CASCADE, `label`(떼어 낸 판 표시), `ordinal`(1부터), `first_mail_id`, `first_sent_at`(대상 메일 안에서 가장 이른 메일), `is_latest` |
 | `attachment_text` | 첨부 문서에서 규칙으로 뽑은 텍스트(해시 단위) | `blob_hash`, `status`(done·empty·unsupported·failed·no_text_layer·needs_office·protected), `detected_type`(바이트 판별 유형), `text_md`, `extractor`(python-docx·openpyxl·python-pptx·office-word/excel/powerpoint·pypdfium2·html·text·email·olefile), `extractor_version` |
+| `archive` | 연 압축 파일(해시 단위, 첨부 마이그레이션 5, [압축 파일 열기](attachment-filter-archive-design.md)) | `blob_hash` PK, `kind`(형식), `status`(ok·encrypted·partial·too_large·failed), `depth`, `member_count`, `opener_version`(올리면 다시 연다), `created_at` |
+| `archive_member` | 압축 안 파일 목록(첨부 마이그레이션 5). 뷰 `content_archive_member`가 첨부마다 `자료.zip/경로` 이름을 붙여 보인다 | `archive_hash` → `archive` ON DELETE CASCADE, `ordinal`(둘이 복합 PK), `path`, `member_hash`(저장한 안 파일의 해시), `size`, `status`(ok·encrypted·too_large·failed·nested·not_selected). `ok`만 추출·해석·내용 색인을 받는다 |
 | `image` | 이미지 크기와 장식 여부(해시 단위) | `blob_hash`, `status`(ok·unsupported), `width`, `height`, `is_decorative` |
 | `subject_hint` | 제목만 같은 스레드 후보(합치지 않음) | `thread_id`, `candidate_thread_id`, `score` |
 | `mail_marker` | 전송 헤더의 자동 발송 표시(등재 판정이 읽음) | `mail_id`, `marker`(`auto-submitted:…`, `precedence:bulk`, `list-id`, `list-unsubscribe` 등) |
 | `contact` | 주소록(수집 마이그레이션 8, [주소록 설계](address-book-design.md)). 정규화할 때 갱신 | `id`, `address`(소문자, UNIQUE), `names`(그 주소로 나온 표시 이름 JSON, 자주 쓴 것 먼저 5개) |
-| `contact_signature` | 그 주소가 보낸 메일의 자기 서명(서명 글 해시마다 한 줄, 남의 맺음 줄이 든 서명은 뺌) | `address`, `sig_hash`(줄마다 공백을 정리한 서명의 SHA-256), `signature`(원문), `last_at`, `mail_id` → `mail` ON DELETE CASCADE |
+| `contact_signature` | 그 주소가 보낸 메일의 자기 서명(서명 글 해시마다 한 줄, 남의 맺음 줄이 든 서명은 뺌) | `address`, `sig_hash`(줄마다 공백을 정리한 서명의 SHA-256), `signature`(원문), `last_at`(마지막으로 쓴 시각), `first_at`(처음 쓴 시각, 수집 마이그레이션 12. 기존 데이터는 메일에서 채우고 못 찾으면 `last_at`), `mail_id` → `mail` ON DELETE CASCADE |
 
 - 스레드 표에는 가지를 따로 저장하지 않는다. `parent_mail_id`로 트리를 만들면 자식이 둘 이상인 지점에서 가지가 나뉜다. 화면과 위키는 이 트리에서 가지를 계산한다.
 - 인용 블록이 저장된 메일과 맞으면 `quoted_mail_id`를 채운다. 맞는 메일이 없으면 인용에서 되살린 **복원된 메일**(`mail.is_restored = 1`)을 만들고 그 메일을 가리킨다. 복원된 메일은 원본 개체가 없다.
@@ -122,6 +124,8 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `thread_card_issue_item` | interpretation | 이슈의 결정·할 일·미결/향후·사실 항목(해석 마이그레이션 8) | `thread_id`, `issue_no` → `thread_card_issue` ON DELETE CASCADE, `item_no`, `kind`, `text`, `mail_id`, `quote`, `owner`, `due`, `direction`, `item_state`, `state_mail_id`, `state_quote`, `replaces_issue_no`, `replaces_item_no` |
 | `thread_card_issue_link` | interpretation | 관련 이슈 연결(해석 마이그레이션 8) | `thread_id`, `a`, `b`(양쪽 → `thread_card_issue` ON DELETE CASCADE, `a < b`) |
 | `signature_fields` | interpretation | 서명 칸(서명 해시 단위, 해석 마이그레이션 7). 없으면 읽는 쪽이 규칙으로 나눈다 | `sig_hash` PK, `org`, `dept`, `title`, `method`(llm·rule), `status`(done·failed), `model`, `ai_run_id`, `prompt_version`, `updated_at` |
+| `person_card` | interpretation | 상세 인물 카드(해석 마이그레이션 11, [인물 카드 설계](person-card-design.md)). 기본 카드는 저장하지 않고 요청 때 만든다 | `address` PK, `status`(done·failed), `summary_md`(업무 요약), `covered_mail_id`(어느 메일까지 반영했는지), `input_hash`, `model`, `ai_run_id`, `format`, `hidden`(대상 기준에서 벗어나 숨김), `created_at`, `updated_at` |
+| `person_card_role` | interpretation | 스레드마다 그 사람의 역할 한 줄(해석 마이그레이션 11) | `address` → `person_card` ON DELETE CASCADE, `thread_id` → `thread` ON DELETE CASCADE(둘이 복합 PK), `role`, `updated_mail_id` |
 | `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed), `method`(llm·rule. 규칙은 인용 부분에만 있는 이미지, P3 해석 마이그레이션 5) |
 | `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `raw_input_hash`(형태소 분석 전 입력 요약값, 훑기 거르기용), `triage_state`, `embed_model`, `indexed_at` |
 | `index_chunk` | search | 색인 단위(글 원문 없음, 위치만) | `owner_kind`, `owner_key`, `seq`, `part`(원천 칸), `start`, `end`(정리된 원천 글 안 위치), `token_count`, `embed_model` |

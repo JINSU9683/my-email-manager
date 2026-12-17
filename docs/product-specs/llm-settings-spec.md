@@ -4,7 +4,7 @@ title: LLM 연결과 단계별 설정
 description: 로컬·사내·외부 LLM 연결과 단계별 모델·effort·프롬프트 설정, 데이터 경계
 status: accepted
 phase: P0 (기본 연결), P1 (설정 탭, 2026-11-11 앞당김)
-last_updated: 2026-12-06
+last_updated: 2026-12-17
 ---
 
 # LLM 연결과 단계별 설정
@@ -14,7 +14,7 @@ LLM을 어디에 연결하고 단계마다 어떤 모델을 쓸지 사용자가 
 ## 요구사항
 
 - 2026-11-13 사용자 결정: 회사 메일 전송 허용·차단 옵션과 provider별 데이터 등급 검사를 제거한다. 사내의 대외 API 접근 제한은 네트워크에서 담당하므로 앱에서는 선택한 연결로 모든 단계 요청을 보낸다. 기존 설정의 `allowed` 값은 호환 목적으로 읽지만 동작에 영향을 주지 않는다.
-- 단계 값 `temperature`(선택, 2026-11-21): 비우면 모델 기본값으로 부른다. 설정 파일에서만 바꾼다(화면 없음). OpenAI 호환·Ollama·Claude API·Gemini 연결에 보내고 CLI 연결에는 보내지 않는다. 질문 탭의 서브 에이전트·판정 단계 기본값은 0이다.
+- 단계 값 `temperature`(선택, 2026-11-21): 비우면 모델 기본값으로 부른다. 설정 파일에서만 바꾼다(화면 없음). OpenAI 호환·Ollama·Claude API·Gemini 연결에 보내고 CLI 연결에는 보내지 않는다. 질문 탭의 서브 에이전트·판정 단계와 답변 채점 단계(2026-12-14)의 기본값은 0이다.
 - Gemini API(Google AI Studio API 키)를 별도 연결 방식 `gemini`로 지원한다. 기본 주소는 `https://generativelanguage.googleapis.com/v1beta/openai`이며 기존 연결과 동일하게 모델 조회·연결 시험·키 저장·단계별 모델 선택을 제공한다. 모델 조회는 이 주소(Google의 OpenAI 호환 API)로 하고, 대화 호출은 도구 호출의 생각 서명을 보존하려고 Google 공식 API로 한다(2026-11-15, [모듈 구조](../design-docs/module-structure-design.md#llm-게이트웨이-corellm)). Gemini에서 공통으로 지원하는 effort는 low/medium/high다(xhigh/max는 high로 보낸다).
 - OpenAI 호환 방식과 Claude(Anthropic Messages) 방식 endpoint를 모두 지원한다. endpoint를 등록할 때 연결 시험을 한다.
 - API 키 없이 Codex CLI 로그인으로 쓰는 `codex exec` 경로와 Claude Code 로그인으로 쓰는 `claude -p` 경로(연결 종류 `claude_cli`, 2026-11-18)도 지원한다. 다른 연결과 동일하게 선택한 단계에 사용한다. 기본 연결 목록에 `codex`와 `claude-code`가 들어 있고, 답변 평가의 외부 채점(`qa_eval_judge_external`)과 대체 채점(`qa_eval_judge_backup`)이 쓴다([질문 탭 명세](agent-qa-spec.md#답변-평가)).
@@ -31,6 +31,7 @@ LLM을 어디에 연결하고 단계마다 어떤 모델을 쓸지 사용자가 
 - 페르소나도 설정 탭에서 관리한다([회신 필요와 초안](reply-draft-spec.md)).
 - **도구 호출 방식(2026-11-14)**: 도구를 쓰는 단계는 단계마다 "도구 호출 방식"을 표준(OpenAI 방식 도구 호출, 기본)과 JSON(모델이 JSON 글로 도구를 고름) 중에서 정한다. 모든 연결 종류(Gemini 포함)의 기본은 표준이다(2026-11-15 사용자 결정). JSON은 Codex CLI처럼 표준 도구 호출이 없는 연결을 위한 대체 경로다. 표준 방식으로 불렀는데 모델이나 연결이 도구를 받지 못하면 JSON 방식으로 바꾸라는 안내를 보인다.
 - **이슈 카드 단계(`thread_card_issues`, 화면 이름 '스레드 카드(이슈)')**: 조정 기간의 이슈 단위 스레드 카드 단계로, 도구를 쓰는 단계에 속해 도구 호출 방식을 고를 수 있다. 저장된 설정이 없으면 `thread_card`의 연결·모델을 따른다. 원격 연결 기본값은 문맥 65,536·출력 8,192·생각 끔(`retry_thinking=False`), 로컬 Ollama 기본값은 문맥 16,384·출력 3,072다([이슈 단위 스레드 카드 설계](../design-docs/thread-card-issues-design.md#단계-설정의-기본값)).
+- **인물 카드 단계(`person_card`, 2026-12-14)**: 상세 인물 카드의 업무 요약과 역할을 만든다. 저장된 설정이 없으면 `thread_card`의 연결·모델을 따른다([인물 카드 설계](../design-docs/person-card-design.md#3-상세-카드-만들기llm-단계-person_card)).
 - **CLI 연결로 질문 탭 전체(2026-11-20 사용자 요청)**: Codex CLI(`codex exec`)와 Claude Code(`claude -p`) 연결을 에이전트 단계 일곱 개 어디에 두어도 질문 탭의 모든 기능(도구를 쓰는 메인·읽기 탐색, 근거 고르기·근거 확인·답 점검·질문 정리·대화 줄이기, 첨부·본문 이미지 보기, 이어 묻기, 중지, 토큰 기록, 답변 평가)이 동작한다. CLI 연결은 도구 호출 방식을 고르지 않는다. 앱이 CLI의 구조화 출력(JSON 스키마)으로 도구 호출과 JSON 응답을 받으므로 화면에는 "CLI 구조화 출력(자동)"으로 보인다. CLI는 호출마다 프로그램을 새로 띄워 로컬·API보다 느리므로, 질문 시간 한도를 넘기기 쉽다는 안내를 에이전트 탭의 실행 한도 옆에 보인다.
 - 질문 탭의 에이전트 단계 여섯 개는 "LLM 단계" 탭이 아니라 설정의 "에이전트" 탭에서 관리한다([질문 탭](agent-qa-spec.md#설정)). 연결 등록·연결 시험·모델 목록은 "LLM 단계" 탭에 그대로 둔다.
 - 사용자 이름과 이메일 주소는 설정의 "프로필" 탭에서 관리한다([사용자 프로필](user-profile-spec.md)).

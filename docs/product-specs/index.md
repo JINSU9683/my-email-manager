@@ -12,7 +12,7 @@
 - [메일 수집과 정규화](ingestion-spec.md) - COM·PST 수집, 일정, 스레드·인용·사본, 메일별 Markdown
 - [등재 판정](triage-spec.md) - 등재·기록 전용·제외 판정, 사용자 등재 규칙 관리·미리보기·기존 메일 적용
 - [판단 요청](decision-request-spec.md) - 판단함과 아침 알림, 응답의 장기 보관
-- [첨부와 이미지 텍스트화](attachment-spec.md) - 첨부 문서·내용 이미지 텍스트화와 요약
+- [첨부와 이미지 텍스트화](attachment-spec.md) - 첨부 문서·내용 이미지·압축 안 파일 텍스트화와 요약, 확장자 거르기
 - [LLM 연결과 단계별 설정](llm-settings-spec.md) - OpenAI·Claude 방식 연결, 단계별 모델 설정, 데이터 경계
 
 ### P1 검색
@@ -36,4 +36,4 @@
 ### P4 지식층
 
 - [장기 메모리와 시간·상태](memory-spec.md) - 근거·유효 기간이 있는 기억
-- [인물과 연관 관계](people-relations-spec.md) - 인물 통합, 엔티티 추출, 관계도
+- [인물과 연관 관계](people-relations-spec.md) - 사람 탭과 인물 카드(먼저 구현), 인물 통합, 엔티티 추출, 관계도

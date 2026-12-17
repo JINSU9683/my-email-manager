@@ -3,7 +3,7 @@ type: Design
 title: 초기 구축과 메일 원천 관리
 description: 초기 구축 화면 흐름, 서버 안 작업 스레드와 적재 순서(빌드), 진행률·일시정지·실패 재시도 API, PST 추가·등록 해제, 임베딩 모델 선택·내려받기, 검색 색인 다시 만들기
 status: accepted
-last_updated: 2026-12-12
+last_updated: 2026-12-17
 ---
 
 # 초기 구축과 메일 원천 관리
@@ -59,7 +59,7 @@ last_updated: 2026-12-12
 
 - 서버는 시작할 때 실행 잠금(`run.lock`)을 잡는다. 서버 프로세스 안에 **작업 스레드 하나**를 두고, 이 스레드가 자기 저장소 연결로 작업을 차례로 돌린다. 웹 요청은 요청 스레드에서 요청마다 새로 연 연결을 쓴다(2026-12-12 바꿈, [응답성 지침](../responsiveness-policy.md)).
 - **빌드**는 순서가 정해진 작업 묶음이다. 종류는 `initial`(초기 적재), `pst_add`(PST 추가), `rebuild_index`(검색 색인 다시 만들기), 등재 규칙 적용(`rules`), 정기 실행(`hourly`·`nightly`·`sync`), 실패 재시도(`retry`), 인용 진단의 다시 파싱(`quote_reparse`, [수집 설계](ingestion-design.md))이다.
-- 초기 적재는 첫 배치 고르기 → 물결 → 나머지 가져오기(PST 적재·COM 전체 읽기), PST 추가는 PST 적재(PST마다 한 단계)·COM 전체 읽기로 원본을 확보한 뒤 위 물결을 실행한다. PST 추가는 모든 물결 뒤 해석([시간대 규칙](attachments-design.md#해석-시간대와-처리-순서)) → 서명 정리(`interpretation.signatures`, [주소록 설계](address-book-design.md)) → 메일 Markdown → 검색 색인을 실행한다. 낮에는 해석 없이 끝나고 첫 야간 작업부터 남은 해석을 이어 간다. PST 추가도 미처리 원본·변경된 원본만 물결 대상으로 고른다.
+- 초기 적재는 첫 배치 고르기 → 물결 → 나머지 가져오기(PST 적재·COM 전체 읽기), PST 추가는 PST 적재(PST마다 한 단계)·COM 전체 읽기로 원본을 확보한 뒤 위 물결을 실행한다. PST 추가는 모든 물결 뒤 해석([시간대 규칙](attachments-design.md#해석-시간대와-처리-순서)) → 서명 정리(`interpretation.signatures`, [주소록 설계](address-book-design.md)) → 인물 카드(`interpretation.person_cards`, [인물 카드 설계](person-card-design.md)) → 메일 Markdown → 검색 색인을 실행한다. 낮에는 해석 없이 끝나고 첫 야간 작업부터 남은 해석을 이어 간다. PST 추가도 미처리 원본·변경된 원본만 물결 대상으로 고른다.
 - `build`(종류, 상태 queued·running·paused·done·failed·cancelled, 만든 시각)와 `build_step`(빌드, 순번, 작업 종류, 매개변수, `job_id`)에 기록한다. 단계의 실제 진행은 작업 실행기의 `job`·`job_checkpoint`·`job_failure`가 갖는다.
 - 작업 스레드는 큐에 있는 빌드를 하나씩 꺼내 단계를 차례로 돌린다. 한 번에 빌드 하나만 돈다. 화면에서 PST를 더 추가하면 새 빌드가 큐에 들어간다.
 - 작업 핸들러는 빌드마다 새로 만든다. 초기 구축에서 고른 임베딩 모델 설정을 읽어야 하기 때문이다.
@@ -118,7 +118,7 @@ last_updated: 2026-12-12
 
 | 단계 | 화면 | 다음으로 넘어가는 조건 |
 |---|---|---|
-| 1. 환경 점검 | GPU 이름·VRAM, Outlook 설치·실행 여부, Ollama 실행과 필요한 모델(`gemma4:e4b`, `qwen3-vl:8b-instruct`) 유무, 데이터 폴더 디스크 여유. 항목마다 정상·주의·문제와 해결 안내(예: `ollama pull …`) | 문제 항목이 있어도 넘어갈 수 있되 경고 |
+| 1. 환경 점검 | GPU 이름·VRAM, Outlook 설치·실행 여부, Ollama 실행과 필요한 모델(`gemma4:e4b`, `qwen3-vl:8b-instruct`) 유무, 데이터 폴더 디스크 여유. 항목마다 정상·주의·문제와 해결 안내(예: `ollama pull …`). 처리하지 않을 첨부 확장자도 여기서 고른다([첨부 확장자 거르기](attachment-filter-archive-design.md)) | 문제 항목이 있어도 넘어갈 수 있되 경고 |
 | 2. 임베딩 모델 | 후보 표(크기, 필요 VRAM, 한국어 점수, 라이선스), 기본 KURE-v3, "첫 색인 뒤 모델을 바꾸려면 검색 색인 재구축" 경고, 내려받기 진행률 또는 로컬 폴더 지정 | 모델이 준비됨(캐시 또는 폴더) |
 | 3. LLM 연결 | 로컬 Ollama 상태, 사내·외부 endpoint 추가(이름, 주소, 방식, API 키)와 연결 시험, 질문 단계 모델 선택(선택 사항) | 로컬 Ollama 연결 성공 |
 | 4. 메일 원천 | PST 추가(찾아보기·경로 붙여넣기, 여러 개), 목록과 상태(추가됨·이미 등록됨·Outlook이 사용 중이라 대기), "Outlook 폴더 불러오기"와 폴더 선택(받은편지함·보낸편지함 기본 체크), [가져오기 시작일](#가져오기-시작일)(확인·예상치) | PST 하나 이상 또는 Outlook 폴더 하나 이상 |
